@@ -11,8 +11,9 @@
  */
 
 import { randomBytes } from 'node:crypto'
-import { mkdir, rename, rm, writeFile } from 'node:fs/promises'
-import { dirname } from 'node:path'
+import { constants } from 'node:fs'
+import { mkdir, open, rename, rm, writeFile } from 'node:fs/promises'
+import { dirname, parse, resolve } from 'node:path'
 
 /**
  * Filesystem options for {@link writeFileAtomic}; `mode` is required so the
@@ -32,6 +33,39 @@ export interface WriteFileAtomicOptions {
   dirMode?: number
 }
 
+/** Make one POSIX directory's current entries crash-durable. */
+async function syncDirectory(path: string): Promise<void> {
+  /* v8 ignore next -- Windows cannot open directories for fsync through Node. */
+  if (process.platform === 'win32') return
+  /* v8 ignore start -- POSIX tests exercise this peer; Windows returns above. */
+  const handle = await open(path, constants.O_RDONLY)
+  try {
+    await handle.sync()
+  } finally {
+    await handle.close()
+  }
+  /* v8 ignore stop */
+}
+
+/**
+ * Persist a possibly-recursive mkdir all the way to the filesystem root.
+ * Existing entries are re-synced deliberately: another process can create a
+ * directory that this process observes before that creator reaches fsync.
+ */
+async function syncDirectoryChain(path: string): Promise<void> {
+  /* v8 ignore next -- Windows cannot open directories for fsync through Node. */
+  if (process.platform === 'win32') return
+  /* v8 ignore start -- POSIX tests exercise this peer; Windows returns above. */
+  let level = resolve(path)
+  const root = parse(level).root
+  for (;;) {
+    await syncDirectory(level)
+    if (level === root) return
+    level = dirname(level)
+  }
+  /* v8 ignore stop */
+}
+
 /**
  * Replace `filename` with `content` in one atomic step, creating parent
  * directories. The content is first written to a random-suffix sibling opened
@@ -41,23 +75,32 @@ export interface WriteFileAtomicOptions {
  * race. The rename also replaces a symlinked target itself instead of writing
  * through to its referent, and the same-directory sibling keeps the rename on
  * one filesystem. On any failure the temp file is removed and the failure
- * rethrown. Crash durability (fsync) is out of scope.
+ * rethrown. Before success, POSIX syncs every parent directory, the staged
+ * inode, and the publication directory; Windows syncs the staged inode before
+ * rename but cannot fsync directory metadata through Node.
  * @param filename - final path receiving the content.
  * @param content - complete next file content.
  * @param options - permission bits for the replacement inode.
  */
 export async function writeFileAtomic(filename: string, content: string, options: WriteFileAtomicOptions): Promise<void> {
-  await mkdir(dirname(filename), {
+  const directory = dirname(filename)
+  await mkdir(directory, {
     recursive: true,
     ...options.dirMode === undefined ? {} : { mode: options.dirMode },
   })
-  // TODO(settings-atomic-durability): Use a replacement that fsyncs the file
-  // and parent directory and preserves owner-only permissions on Windows.
+  await syncDirectoryChain(directory)
   const temp = `${filename}.${randomBytes(6).toString('hex')}.tmp`
+  let handle: Awaited<ReturnType<typeof open>> | undefined
   try {
-    await writeFile(temp, content, { mode: options.mode, flag: 'wx' })
+    handle = await open(temp, 'wx', options.mode)
+    await handle.writeFile(content)
+    await handle.sync()
+    await handle.close()
+    handle = undefined
     await rename(temp, filename)
+    await syncDirectory(directory)
   } catch (error) {
+    if (handle !== undefined) await handle.close().catch(() => {})
     await rm(temp, { force: true })
     throw error
   }

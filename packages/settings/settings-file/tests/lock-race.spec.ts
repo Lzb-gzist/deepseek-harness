@@ -1,5 +1,6 @@
-// A temp-file write failure cannot be timed from outside. The `fs/promises` API
-// injects it once so the test can prove that the writer lock still releases.
+// A temp-file handle write failure cannot be timed from outside. The
+// `fs/promises` API injects it once so the test can prove that the writer lock
+// still releases.
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { Context } from '@deepseek-ai/cordis'
 import z from '@deepseek-ai/schemastery'
@@ -21,6 +22,19 @@ vi.mock('node:fs/promises', async (importOriginal) => {
   const actual = await importOriginal<typeof import('node:fs/promises')>()
   return {
     ...actual,
+    open: async (...args: Parameters<typeof actual.open>) => {
+      const handle = await actual.open(...args)
+      if (!String(args[0]).endsWith('.tmp')) return handle
+      const realWriteFile = handle.writeFile.bind(handle)
+      handle.writeFile = async (...writeArgs: Parameters<typeof handle.writeFile>) => {
+        if (state.failTempWrite) {
+          state.failTempWrite = false
+          throw Object.assign(new Error('ENOSPC: injected file-handle write failure'), { code: 'ENOSPC' })
+        }
+        return realWriteFile(...writeArgs)
+      }
+      return handle
+    },
     writeFile: (async (path: unknown, ...rest: never[]) => {
       if (state.holdDocumentCreate && String(path).endsWith('settings.yaml')) {
         state.holdDocumentCreate = false
@@ -30,10 +44,6 @@ vi.mock('node:fs/promises', async (importOriginal) => {
       if (state.failDocumentCreate && String(path).endsWith('settings.yaml')) {
         state.failDocumentCreate = false
         throw Object.assign(new Error('ENOSPC: injected document create failure'), { code: 'ENOSPC' })
-      }
-      if (state.failTempWrite && String(path).endsWith('.tmp')) {
-        state.failTempWrite = false
-        throw Object.assign(new Error('ENOSPC: injected writeFile failure'), { code: 'ENOSPC' })
       }
       return (actual.writeFile as (path: unknown, ...args: never[]) => Promise<void>)(path, ...rest)
     }) as typeof actual.writeFile,

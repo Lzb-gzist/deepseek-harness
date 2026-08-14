@@ -2,7 +2,7 @@
 
 English | [中文](README.zh.md)
 
-Zero-dependency atomic file replacement shared by file-backed stores that must never leave partial, symlink-hijacked, or wider-than-intended content on disk — the user-settings document (`dsh-settings-file`) and the credentials store (`dsh-credentials-local`).
+Zero-dependency atomic file replacement with crash-durable POSIX publication, shared by file-backed stores that must never leave partial, symlink-hijacked, wider-than-intended, or success-reported-but-unpersisted content on disk — the user-settings document (`dsh-settings-file`) and the credentials store (`dsh-credentials-local`).
 
 ## Surface
 
@@ -26,7 +26,8 @@ await withFileLock('/home/u/.dsh/settings.yaml', async () => {
 - **The fresh inode carries `mode` through the rename**: replacing a wider-permission file narrows it without a chmod race. `mode` is required so the permission decision stays visible at every call site (subject to the process umask, like every fresh inode).
 - **`rename` replaces a symlinked target itself**, never writing through to its referent.
 - **Same-directory sibling** keeps the rename on one filesystem, so the swap stays atomic.
-- Parent directories are created; on any failure the temp is removed and the failure rethrown; readers observe either the old or the new complete content.
+- **Durable POSIX publication** syncs the possibly-recursive parent chain, the staged inode, and the publication directory in that order. A content-sync failure leaves the old target untouched. A final directory-sync failure is still reported even though the complete new target may already be visible, because durability was not proven.
+- Parent directories are created; on any pre-publication failure the temp is removed and the failure rethrown; readers observe either the old or the new complete content.
 
 `withFileLock` serializes the writers of one file across processes, for the read-render-commit cycles a bare atomic commit cannot make safe on its own. The lock is a `wx`-created `<filename>.lock` sibling, so readers never contend; waiters back off exponentially and fail with a timeout rather than block forever. A contender never removes the existing lock: age cannot distinguish a crashed owner from a paused live writer.
 
@@ -40,6 +41,6 @@ None; nothing here enters a request prefix.
 
 ## Known Limitations and Deferred Work
 
-- **Atomic, not durable** — no `fsync` of the file or its directory, so after a crash the rename may be observed unwound. The file-backed stores here re-read and republish on boot, keeping durability the caller's policy.
+- **Windows namespace durability** — staged file bytes are synced before rename, but Node does not expose directory `fsync` or a write-through replacement primitive. Windows therefore retains the atomic complete-file guarantee without the POSIX proof that the renamed directory entry is crash-durable.
 - **String content only** — no `Buffer` or stream form until a consumer needs one.
 - **Orphaned locks require operator recovery** — a process that exits while holding the lock can leave the sibling behind. Later writers time out without deleting it; an operator removes it only after verifying that no writer still owns it. File age alone is not safe evidence of abandonment.

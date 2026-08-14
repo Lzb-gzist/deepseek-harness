@@ -1,7 +1,8 @@
-import { lstat, mkdir, mkdtemp, readFile, readdir, stat, symlink, writeFile } from 'node:fs/promises'
+import { lstat, mkdir, mkdtemp, open, readFile, readdir, stat, symlink, writeFile } from 'node:fs/promises'
+import type { FileHandle } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { describe, expect, it } from 'vitest'
+import { describe, expect, it, vi } from 'vitest'
 import { withFileLock, writeFileAtomic } from '../src/index.ts'
 
 async function scratch(): Promise<string> {
@@ -36,6 +37,58 @@ describe('writeFileAtomic', () => {
     expect((await lstat(target)).isSymbolicLink()).toBe(false)
     expect(await readFile(target, 'utf8')).toBe('replaced')
     expect(await readFile(victim, 'utf8')).toBe('victim-content')
+  })
+
+  it.skipIf(process.platform === 'win32')('syncs both content and directory metadata before reporting success', async () => {
+    const dir = await scratch()
+    const target = join(dir, 'nested', 'doc.yaml')
+    const probe = await open(dir, 'r')
+    const prototype = Object.getPrototypeOf(probe) as { sync: () => Promise<void> }
+    await probe.close()
+    const realSync = prototype.sync
+    const syncedKinds: string[] = []
+    const spy = vi.spyOn(prototype, 'sync').mockImplementation(async function (this: FileHandle) {
+      const info = await this.stat()
+      syncedKinds.push(info.isDirectory() ? 'directory' : 'file')
+      await realSync.call(this)
+    })
+
+    try {
+      await writeFileAtomic(target, 'durable\n', { mode: 0o600, dirMode: 0o700 })
+    } finally {
+      spy.mockRestore()
+    }
+
+    expect(syncedKinds).toContain('file')
+    expect(syncedKinds).toContain('directory')
+  })
+
+  it('keeps the old file and removes staging when content fsync fails', async () => {
+    const dir = await scratch()
+    const target = join(dir, 'doc.yaml')
+    await writeFile(target, 'old\n', { mode: 0o600 })
+    const probe = await open(target, 'r')
+    const prototype = Object.getPrototypeOf(probe) as { sync: () => Promise<void> }
+    await probe.close()
+    const realSync = prototype.sync
+    let failed = false
+    const spy = vi.spyOn(prototype, 'sync').mockImplementation(async function (this: FileHandle) {
+      const info = await this.stat()
+      if (info.isFile() && !failed) {
+        failed = true
+        throw new Error('simulated content fsync failure')
+      }
+      await realSync.call(this)
+    })
+
+    try {
+      await expect(writeFileAtomic(target, 'new\n', { mode: 0o600 })).rejects.toThrow(/simulated content fsync failure/)
+    } finally {
+      spy.mockRestore()
+    }
+
+    expect(await readFile(target, 'utf8')).toBe('old\n')
+    expect((await readdir(dir)).filter(entry => entry.endsWith('.tmp'))).toEqual([])
   })
 
   it('leaves no temp sibling and rethrows when the rename fails', async () => {
