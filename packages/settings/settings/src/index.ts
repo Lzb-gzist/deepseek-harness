@@ -425,8 +425,9 @@ export abstract class SettingsProvider extends Service {
   /**
    * Register a namespace schema and receive its owner scope. The registration
    * is an effect on the calling plugin's fiber: disposing that fiber removes
-   * the namespace and its observers. An invalid stored section fails the
-   * registration itself — the earliest point where the schema can judge it.
+   * the namespace, deactivates every observer, and waits for invocations that
+   * already started. An invalid stored section fails the registration itself —
+   * the earliest point where the schema can judge it.
    * @param ns - unique namespace; duplicate registration fails loud.
    * @param schema - schemastery schema resolving this namespace's value.
    * @param options - composition `base` layer and effect timing.
@@ -450,9 +451,13 @@ export abstract class SettingsProvider extends Service {
     }
     this.ctx.effect(() => {
       this.registrations.set(ns, registration)
-      // TODO(settings-registration-quiescence): Deactivate every watcher and await
-      // its tail on disposal so callbacks cannot outlive the registrant fiber.
-      return () => this.registrations.delete(ns)
+      return async () => {
+        const watchers = [...registration.watchers]
+        for (const watcher of watchers) watcher.active = false
+        registration.watchers.clear()
+        this.registrations.delete(ns)
+        await Promise.allSettled(watchers.map(watcher => watcher.tail))
+      }
     }, `settings.register(${JSON.stringify(String(ns))})`)
     return {
       get: () => registration.resolved as T,

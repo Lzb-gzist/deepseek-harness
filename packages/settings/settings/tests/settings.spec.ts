@@ -612,6 +612,38 @@ describe('third review regressions', () => {
     expect(finished).toBe(true)
   })
 
+  it('deactivates and drains watchers when the registration owner disposes', async () => {
+    const { ctx, provider } = await boot()
+    let releaseFirst: (() => void) | undefined
+    const observed: string[] = []
+    const owner = ctx.plugin({
+      inject: ['settings'],
+      apply: (child: Context) => {
+        const scope = child.settings.register(settingsNamespace('ui-theme'), ThemeSchema)
+        scope.watch(async (next) => {
+          observed.push(next.theme)
+          if (releaseFirst === undefined) {
+            await new Promise<void>((resolve) => { releaseFirst = resolve })
+          }
+        })
+      },
+    })
+    await owner
+    provider.pushExternal({ 'ui-theme': { theme: 'light' } })
+    await vi.waitFor(() => { expect(releaseFirst).toBeDefined() })
+    provider.pushExternal({ 'ui-theme': { theme: 'dark' } })
+
+    let disposed = false
+    const disposal = owner.dispose().then(() => { disposed = true })
+    await new Promise(resolve => setTimeout(resolve, 15))
+    expect(disposed).toBe(false)
+
+    releaseFirst!()
+    await disposal
+    await new Promise(resolve => setTimeout(resolve, 10))
+    expect(observed).toEqual(['light'])
+  })
+
   it('rejects a Date at its path before anything persists', async () => {
     const { ctx, provider } = await boot()
     const scope = ctx.settings.register(settingsNamespace('ui-theme'), z.object({ value: z.any() }))
