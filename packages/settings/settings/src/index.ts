@@ -632,16 +632,35 @@ export abstract class SettingsProvider extends Service {
           : (snapshot['ops'] as SettingsPathOp[]).reduce(applyPathOp, current)
       const next = deepFreeze(this.resolve(registration.schema, registration.base, section, registration.validate))
       await this.persist(ns, section)
-      // The write reached storage either way; the cache must say so. Commit
-      // only when this registration is still the namespace owner — a fiber
-      // disposed (or replaced) mid-persist must not receive the notification.
+      // The write reached storage either way; the cache must say so. A fiber
+      // disposed mid-persist must not receive the notification. If another
+      // registration now owns the namespace, however, resolve the persisted
+      // section against that owner's contract so it cannot remain stale.
+      const beforeCommit = this.document[ns]
       this.document[ns] = section
-      // TODO(settings-replacement-resync): Re-resolve any replacement registration
-      // from this persisted section so an old in-flight write cannot leave it stale.
-      if (this.registrations.get(ns) === registration && !this.isStopped()) {
-        this.bumpRevision(registration, current, section)
-        this.commit(registration, next, 'update')
+      if (this.isStopped()) return
+      const owner = this.registrations.get(ns)
+      if (owner === undefined) return
+      // Revision describes the raw section, so it advances even when the
+      // current owner's schema rejects that section and its resolved value
+      // must stay at last-good.
+      this.bumpRevision(owner, beforeCommit, section)
+      if (owner === registration) {
+        this.commit(owner, next, 'update')
+        return
       }
+      let replacementNext: unknown
+      try {
+        replacementNext = deepFreeze(this.resolve(owner.schema, owner.base, section, owner.validate))
+      } catch (error) {
+        // Persistence already succeeded, so rejecting the old caller here
+        // would falsely report that its write did not happen. Match publish():
+        // the current owner keeps its last good value and the failure is loud.
+        this.ctx.logger.warn('settings: keeping last good "%s" after invalid stored section', owner.ns)
+        this.ctx.logger.warn(error)
+        return
+      }
+      this.commit(owner, replacementNext, 'update')
     })
     this.writeQueues.set(ns, run)
     return run

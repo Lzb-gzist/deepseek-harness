@@ -515,6 +515,78 @@ describe('second review regressions', () => {
     await expect(second).rejects.toThrow(/registration was disposed before the queued/)
   })
 
+  it('resyncs a replacement registration after an old owner write persists', async () => {
+    const { ctx } = await boot({ persistDelayMs: 20 })
+    let oldScope: SettingsScope<ThemeConfig> | undefined
+    const oldOwner = ctx.plugin({
+      inject: ['settings'],
+      apply: (child: Context) => {
+        oldScope = child.settings.register(settingsNamespace('ui-theme'), ThemeSchema)
+      },
+    })
+    await oldOwner
+    const write = oldScope!.update({ theme: 'light' })
+    await new Promise(resolve => setTimeout(resolve, 5))
+    await oldOwner.dispose()
+
+    let replacement: SettingsScope<ThemeConfig> | undefined
+    const watcher = vi.fn()
+    const newOwner = ctx.plugin({
+      inject: ['settings'],
+      apply: (child: Context) => {
+        replacement = child.settings.register(settingsNamespace('ui-theme'), ThemeSchema)
+        replacement.watch(watcher)
+      },
+    })
+    await newOwner
+    expect(replacement!.get().theme).toBe('dark')
+
+    await write
+
+    expect(ctx.settings.describe()[0]!.user).toEqual({ theme: 'light' })
+    expect(replacement!.get().theme).toBe('light')
+    await vi.waitFor(() => { expect(watcher).toHaveBeenCalledTimes(1) })
+  })
+
+  it('keeps a replacement last-good when an old owner write violates its contract', async () => {
+    const { ctx } = await boot({ persistDelayMs: 20 })
+    let oldScope: SettingsScope<ThemeConfig> | undefined
+    const oldOwner = ctx.plugin({
+      inject: ['settings'],
+      apply: (child: Context) => {
+        oldScope = child.settings.register(settingsNamespace('ui-theme'), ThemeSchema)
+      },
+    })
+    await oldOwner
+    const write = oldScope!.update({ theme: 'light' })
+    await new Promise(resolve => setTimeout(resolve, 5))
+    await oldOwner.dispose()
+
+    let replacement: SettingsScope<ThemeConfig> | undefined
+    const watcher = vi.fn()
+    const newOwner = ctx.plugin({
+      inject: ['settings'],
+      apply: (child: Context) => {
+        replacement = child.settings.register(settingsNamespace('ui-theme'), ThemeSchema, {
+          validate: (value) => {
+            if (value.theme === 'light') throw new Error('light theme is not supported')
+          },
+        })
+        replacement.watch(watcher)
+      },
+    })
+    await newOwner
+
+    await expect(write).resolves.toBeUndefined()
+
+    expect(ctx.settings.describe()[0]).toMatchObject({
+      user: { theme: 'light' },
+      revision: 1,
+    })
+    expect(replacement!.get().theme).toBe('dark')
+    expect(watcher).not.toHaveBeenCalled()
+  })
+
   it('snapshots the patch at call time so caller mutation cannot leak in', async () => {
     const { ctx } = await boot()
     const scope = ctx.settings.register(settingsNamespace('ui-theme'), ThemeSchema)
