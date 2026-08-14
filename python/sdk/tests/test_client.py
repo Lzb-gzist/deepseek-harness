@@ -852,6 +852,66 @@ for line in sys.stdin:
     client.close()
 
 
+def test_client_restart_isolates_runtime_queues(tmp_path: Path) -> None:
+    script = tmp_path / "fake_bridge.py"
+    script.write_text(
+        """
+import json
+import os
+import sys
+
+print(f"runtime pid {os.getpid()}", file=sys.stderr, flush=True)
+
+for line in sys.stdin:
+    msg = json.loads(line)
+    if msg.get("method") == "initialize":
+        print(json.dumps({"jsonrpc": "2.0", "id": msg["id"], "result": {"serverInfo": {"name": "fake-dsh"}}}), flush=True)
+        print(json.dumps({"jsonrpc": "2.0", "method": "runtime/ready", "params": {"pid": os.getpid()}}), flush=True)
+        print(json.dumps({"jsonrpc": "2.0", "id": "runtime-request", "method": "runtime/input", "params": {"pid": os.getpid()}}), flush=True)
+    elif msg.get("method") == "shutdown":
+        print(json.dumps({"jsonrpc": "2.0", "id": msg["id"], "result": {}}), flush=True)
+        break
+""".strip()
+    )
+
+    client = HarnessClient(HarnessConfig(launch_args_override=(sys.executable, str(script))))
+
+    def run_cycle() -> tuple[int, int]:
+        client.start()
+        client.initialize(provider="deepseek-official", cwd="/workspace", model="dsagent")
+        notification = client.next_notification()
+        request = client.next_request()
+        assert notification.method == "runtime/ready"
+        assert request.method == "runtime/input"
+        return int(notification.payload["pid"]), int(request.payload["pid"])
+
+    try:
+        first_notification_pid, first_request_pid = run_cycle()
+        first_generation = client._runtime_generation
+        client.close()
+        second_notification_pid, second_request_pid = run_cycle()
+        second_generation = client._runtime_generation
+        client._handle_message(
+            {"jsonrpc": "2.0", "method": "stale/notification"},
+            generation=first_generation,
+        )
+        client._handle_message(
+            {"jsonrpc": "2.0", "id": "stale-request", "method": "stale/request"},
+            generation=first_generation,
+        )
+        client._fail_waiters(RuntimeError("stale closure"), generation=first_generation)
+        assert client._notifications.qsize() == 0
+        assert client._requests.qsize() == 0
+    finally:
+        client.close()
+
+    assert first_notification_pid == first_request_pid
+    assert second_notification_pid == second_request_pid
+    assert second_notification_pid != first_notification_pid
+    assert second_generation > first_generation
+    assert all(str(first_notification_pid) not in line for line in client._stderr_lines)
+
+
 def test_runtime_closed_error_includes_stderr_tail(tmp_path: Path) -> None:
     script = tmp_path / "crashing_runtime.py"
     script.write_text(

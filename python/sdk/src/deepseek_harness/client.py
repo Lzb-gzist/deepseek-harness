@@ -52,6 +52,7 @@ class HarnessClient:
         self._stderr_lines: deque[str] = deque(maxlen=400)
         self._reader_thread: threading.Thread | None = None
         self._stderr_thread: threading.Thread | None = None
+        self._runtime_generation = 0
 
     def __enter__(self) -> "HarnessClient":
         self.start()
@@ -64,13 +65,20 @@ class HarnessClient:
         if self._proc is not None:
             return
         with self._lock:
-            self._session_parents.clear()
+            self._runtime_generation += 1
+            generation = self._runtime_generation
+            self._responses = {}
+            self._notifications = queue.Queue()
+            self._session_parents = {}
+            self._requests = queue.Queue()
+            self._stderr_lines = deque(maxlen=400)
+            stderr_lines = self._stderr_lines
         args = list(self.config.launch_args_override or self._default_launch_args())
         env = os.environ.copy()
         if self.config.env:
             env.update(self.config.env)
         self._inject_bundled_default_config(env)
-        self._proc = subprocess.Popen(
+        proc = subprocess.Popen(
             args,
             stdin=subprocess.PIPE,
             stdout=subprocess.PIPE,
@@ -81,13 +89,16 @@ class HarnessClient:
             env=env,
             bufsize=1,
         )
-        self._start_reader_thread()
-        self._start_stderr_thread()
+        self._proc = proc
+        self._start_reader_thread(proc, generation)
+        self._start_stderr_thread(proc, stderr_lines)
 
     def close(self) -> None:
         proc = self._proc
         if proc is None:
             return
+        with self._lock:
+            generation = self._runtime_generation
         try:
             self.request("shutdown", None, response_model=_ShutdownResponse, timeout_seconds=self.config.shutdown_timeout_seconds)
         except Exception as exc:
@@ -107,8 +118,12 @@ class HarnessClient:
         except subprocess.TimeoutExpired:
             proc.kill()
             proc.wait()
-        self._proc = None
-        self._fail_waiters(self._runtime_closed_error("DeepSeek Harness runtime closed"))
+        self._fail_waiters(
+            self._runtime_closed_error("DeepSeek Harness runtime closed"),
+            generation=generation,
+        )
+        if self._proc is proc:
+            self._proc = None
         if self._reader_thread and self._reader_thread.is_alive():
             self._reader_thread.join(timeout=0.5)
         if self._stderr_thread and self._stderr_thread.is_alive():
@@ -307,17 +322,30 @@ class HarnessClient:
         except Exception as exc:
             raise self._runtime_closed_error("Failed to write to DeepSeek Harness runtime") from exc
 
-    def _start_reader_thread(self) -> None:
-        self._reader_thread = threading.Thread(target=self._reader_loop, name="dsh-runtime-reader", daemon=True)
+    def _start_reader_thread(self, proc: subprocess.Popen[str], generation: int) -> None:
+        self._reader_thread = threading.Thread(
+            target=self._reader_loop,
+            args=(proc, generation),
+            name="dsh-runtime-reader",
+            daemon=True,
+        )
         self._reader_thread.start()
 
-    def _start_stderr_thread(self) -> None:
-        self._stderr_thread = threading.Thread(target=self._stderr_loop, name="dsh-runtime-stderr", daemon=True)
+    def _start_stderr_thread(
+        self,
+        proc: subprocess.Popen[str],
+        stderr_lines: deque[str],
+    ) -> None:
+        self._stderr_thread = threading.Thread(
+            target=self._stderr_loop,
+            args=(proc, stderr_lines),
+            name="dsh-runtime-stderr",
+            daemon=True,
+        )
         self._stderr_thread.start()
 
-    def _reader_loop(self) -> None:
-        proc = self._proc
-        if proc is None or proc.stdout is None:
+    def _reader_loop(self, proc: subprocess.Popen[str], generation: int) -> None:
+        if proc.stdout is None:
             return
         try:
             for line in proc.stdout:
@@ -327,30 +355,42 @@ class HarnessClient:
                     message = json.loads(line)
                 except json.JSONDecodeError:
                     continue
-                self._handle_message(message)
+                self._handle_message(message, generation=generation)
         except BaseException as exc:
-            self._fail_waiters(exc)
+            self._fail_waiters(exc, generation=generation)
         finally:
-            self._fail_waiters(self._runtime_closed_error("DeepSeek Harness runtime stdout closed"))
+            self._fail_waiters(
+                self._runtime_closed_error("DeepSeek Harness runtime stdout closed"),
+                generation=generation,
+            )
 
-    def _stderr_loop(self) -> None:
-        proc = self._proc
-        if proc is None or proc.stderr is None:
+    def _stderr_loop(
+        self,
+        proc: subprocess.Popen[str],
+        stderr_lines: deque[str],
+    ) -> None:
+        if proc.stderr is None:
             return
         for line in proc.stderr:
-            self._stderr_lines.append(line.rstrip())
+            stderr_lines.append(line.rstrip())
 
-    def _handle_message(self, message: object) -> None:
+    def _handle_message(self, message: object, *, generation: int | None = None) -> None:
         if not isinstance(message, dict):
             return
         msg_id = message.get("id")
         method = message.get("method")
         if isinstance(msg_id, (str, int)) and isinstance(method, str):
             params = message.get("params")
-            self._requests.put(IncomingRequest(id=msg_id, method=method, payload=params if isinstance(params, dict) else {}))
+            with self._lock:
+                if generation is not None and generation != self._runtime_generation:
+                    return
+                requests = self._requests
+            requests.put(IncomingRequest(id=msg_id, method=method, payload=params if isinstance(params, dict) else {}))
             return
         if isinstance(msg_id, (str, int)):
             with self._lock:
+                if generation is not None and generation != self._runtime_generation:
+                    return
                 waiter = self._responses.pop(str(msg_id), None)
             if waiter is None:
                 return
@@ -364,8 +404,11 @@ class HarnessClient:
             params = message.get("params")
             notification = Notification(method=method, payload=params if isinstance(params, dict) else {})
             with self._lock:
+                if generation is not None and generation != self._runtime_generation:
+                    return
                 self._record_session_relationship_locked(notification)
                 subscribers = list(self._notification_subscribers.items())
+                notifications = self._notifications
             delivered = False
             for subscription_id, (subscriber, predicate) in subscribers:
                 try:
@@ -381,20 +424,24 @@ class HarnessClient:
                     subscriber.put(notification)
                     delivered = True
             if not delivered:
-                self._notifications.put(notification)
+                notifications.put(notification)
 
-    def _fail_waiters(self, exc: BaseException) -> None:
+    def _fail_waiters(self, exc: BaseException, *, generation: int | None = None) -> None:
         with self._lock:
+            if generation is not None and generation != self._runtime_generation:
+                return
             waiters = list(self._responses.values())
             self._responses.clear()
             subscribers = list(self._notification_subscribers.values())
             self._notification_subscribers.clear()
+            notifications = self._notifications
+            requests = self._requests
         for waiter in waiters:
             waiter.put(exc)
         for subscriber, _predicate in subscribers:
             subscriber.put(exc)
-        self._notifications.put(exc)
-        self._requests.put(exc)
+        notifications.put(exc)
+        requests.put(exc)
 
     def _runtime_closed_error(self, reason: str) -> TransportClosedError:
         diagnostics = self._runtime_diagnostics()
