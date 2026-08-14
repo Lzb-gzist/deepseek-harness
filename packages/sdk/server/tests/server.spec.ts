@@ -109,6 +109,102 @@ async function settleSubagent(
 }
 
 describe('HarnessSdkJsonRpcServer', () => {
+  it('rejects reinitialization and keeps the session route immutable', async () => {
+    const live = new Map<string, Agent>()
+    const create = vi.fn(async (options: {
+      sessionId: SessionId
+      agentOptions: { provider: string; model: string; maxTokens?: number }
+    }) => {
+      const id = String(options.sessionId)
+      const agent = ({
+        id: SessionId(id),
+        followup: vi.fn<Agent['followup']>(),
+      } satisfies Pick<Agent, 'id' | 'followup'>) as unknown as Agent
+      live.set(id, agent)
+      return { agent, dispose: vi.fn(() => Promise.resolve()) }
+    })
+    const ctx = {
+      on: vi.fn(() => () => undefined),
+      agents: { create, get: (id: SessionId) => live.get(String(id)) },
+      get: () => ({
+        listProviders: () => [
+          { id: 'route-a', name: 'Route A' },
+          { id: 'route-b', name: 'Route B' },
+        ],
+      }),
+    } as unknown as Context
+    const server = new HarnessSdkJsonRpcServer(ctx, new FakeTransport())
+
+    try {
+      await server.initialize({ cwd: '/workspace-a', provider: 'route-a', model: 'model-a', maxTokens: 111 })
+      await server.prompt({ sessionId: 'first', contentBlocks: [] })
+      const secondInitialize = await server.initialize({
+        cwd: '/workspace-b',
+        provider: 'route-b',
+        model: 'model-b',
+        maxTokens: 222,
+      }).then(
+        () => undefined,
+        (error: unknown) => error,
+      )
+      await server.prompt({ sessionId: 'second', contentBlocks: [] })
+
+      expect(secondInitialize).toMatchObject({ message: 'SDK server is already initialized' })
+      expect(create.mock.calls.map(([options]) => options.agentOptions)).toEqual([
+        { provider: 'route-a', model: 'model-a', maxTokens: 111 },
+        { provider: 'route-a', model: 'model-a', maxTokens: 111 },
+      ])
+    } finally {
+      await server.shutdown()
+    }
+  })
+
+  it('reserves initialization while an adapter mount is pending', async () => {
+    const mount = Promise.withResolvers<{ dispose(): Promise<void> }>()
+    const mountedFiber = { dispose: vi.fn(() => Promise.resolve()) }
+    const plugin = vi.fn(() => mount.promise)
+    const ctx = {
+      on: vi.fn(() => () => undefined),
+      agents: { create: vi.fn(), get: () => undefined },
+      get: () => ({ listProviders: () => [] }),
+      plugin,
+    } as unknown as Context
+    const server = new HarnessSdkJsonRpcServer(ctx, new FakeTransport())
+
+    const first = server.initialize({ cwd: '/workspace-a', provider: 'deepseek-official', model: 'model-a' })
+    await vi.waitFor(() => { expect(plugin).toHaveBeenCalledOnce() })
+    await expect(server.initialize({ cwd: '/workspace-b', provider: 'deepseek-official', model: 'model-b' }))
+      .rejects.toThrow('SDK server initialization is already in progress')
+    mount.resolve(mountedFiber)
+    await expect(first).resolves.toMatchObject({ serverInfo: { name: 'deepseek-harness-sdk-runtime' } })
+    await expect(server.initialize({ cwd: '/workspace-c', provider: 'deepseek-official', model: 'model-c' }))
+      .rejects.toThrow('SDK server is already initialized')
+
+    await server.shutdown()
+    expect(mountedFiber.dispose).toHaveBeenCalledOnce()
+  })
+
+  it('does not publish a mounted adapter after shutdown wins initialization', async () => {
+    const mount = Promise.withResolvers<{ dispose(): Promise<void> }>()
+    const mountedFiber = { dispose: vi.fn(() => Promise.resolve()) }
+    const plugin = vi.fn(() => mount.promise)
+    const ctx = {
+      on: vi.fn(() => () => undefined),
+      agents: { create: vi.fn(), get: () => undefined },
+      get: () => ({ listProviders: () => [] }),
+      plugin,
+    } as unknown as Context
+    const server = new HarnessSdkJsonRpcServer(ctx, new FakeTransport())
+
+    const initialize = server.initialize({ cwd: '/workspace', provider: 'deepseek-official', model: 'model' })
+    await vi.waitFor(() => { expect(plugin).toHaveBeenCalledOnce() })
+    await server.shutdown()
+    mount.resolve(mountedFiber)
+
+    await expect(initialize).rejects.toThrow('SDK server is shutting down')
+    expect(mountedFiber.dispose).toHaveBeenCalledOnce()
+  })
+
   it('creates a harness agent and calls the configured OpenAI-compatible endpoint', { timeout: 15_000 }, async () => {
     const storageDir = await mkdtemp(join(tmpdir(), 'dsh-jsonrpc-'))
     const llmServer = await mockCompletionServer()

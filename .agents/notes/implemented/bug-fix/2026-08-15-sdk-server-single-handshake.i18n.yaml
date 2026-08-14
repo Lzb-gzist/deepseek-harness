@@ -1,0 +1,6 @@
+# Bilingual-pair consistency record (docs/i18n/README.md): the git blob hash of each
+# side as of the last confirmed-consistent state. Both languages carry equal authority;
+# after editing either side, bring the other along and re-record with:
+#   pnpm run verify-translation-pairing --write .agents/notes/implemented/bug-fix/2026-08-15-sdk-server-single-handshake.md
+2026-08-15-sdk-server-single-handshake.md: 66a003bd8ef746baf00d84e05c2ff702c60da8cd
+2026-08-15-sdk-server-single-handshake.zh.md: bd1c75710ec04196896afb3fa68af0ccb5bdd6ae

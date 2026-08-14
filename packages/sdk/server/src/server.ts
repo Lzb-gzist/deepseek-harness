@@ -29,6 +29,8 @@ interface SessionRecord {
   handle: AgentHandle
 }
 
+type InitializationState = 'new' | 'initializing' | 'ready'
+
 /** Recover the delegating parent from the service-owned scoped carrier. */
 function subagentParentOf(carrier: Scoped<SubagentRuntime>): Agent {
   return carrierKeyOf(carrier) as Agent
@@ -56,6 +58,7 @@ export class HarnessSdkJsonRpcServer {
   private model = 'deepseek-official'
   private maxTokens: number | undefined
   private llmFiber: { dispose(): Promise<void> } | undefined
+  private initializationState: InitializationState = 'new'
   private readonly sessions = new Map<string, SessionRecord>()
   private readonly sessionCreations = new Map<string, Promise<SessionRecord>>()
   private readonly disposers: (() => void)[] = []
@@ -109,19 +112,39 @@ export class HarnessSdkJsonRpcServer {
    * @returns server identity for the handshake.
    */
   async initialize(params: InitializeParams): Promise<InitializeResult> {
-    if (params.maxTokens !== undefined
-      && (!Number.isSafeInteger(params.maxTokens) || params.maxTokens <= 0)) {
-      throw new TypeError('initialize maxTokens must be a positive safe integer')
+    if (this.shuttingDown) throw new Error('SDK server is shutting down')
+    if (this.initializationState === 'ready') throw new Error('SDK server is already initialized')
+    if (this.initializationState === 'initializing') throw new Error('SDK server initialization is already in progress')
+    this.initializationState = 'initializing'
+    try {
+      if (params.maxTokens !== undefined
+        && (!Number.isSafeInteger(params.maxTokens) || params.maxTokens <= 0)) {
+        throw new TypeError('initialize maxTokens must be a positive safe integer')
+      }
+      const cwd = resolve(params.cwd)
+      const provider = params.provider
+      const model = params.model
+      const maxTokens = params.maxTokens
+      let mountedFiber: { dispose(): Promise<void> } | undefined
+      if (!this.hasAdapterFor(provider)) {
+        if (provider !== 'deepseek-official') throw new Error(`no adapter registered for provider "${provider}"`)
+        mountedFiber = await this.ctx.plugin(LlmDeepSeek, {})
+        if (this.isShuttingDown()) {
+          await mountedFiber.dispose()
+          throw new Error('SDK server is shutting down')
+        }
+      }
+      this.cwd = cwd
+      this.provider = provider
+      this.model = model
+      this.maxTokens = maxTokens
+      this.llmFiber = mountedFiber
+      this.initializationState = 'ready'
+      return { serverInfo: { name: 'deepseek-harness-sdk-runtime', version: '0.0.1' } }
+    } catch (error) {
+      this.initializationState = 'new'
+      throw error
     }
-    this.cwd = resolve(params.cwd)
-    this.provider = params.provider
-    this.model = params.model
-    this.maxTokens = params.maxTokens
-    if (!this.hasAdapterFor(this.provider)) {
-      if (this.provider !== 'deepseek-official') throw new Error(`no adapter registered for provider "${this.provider}"`)
-      this.llmFiber = await this.ctx.plugin(LlmDeepSeek, {})
-    }
-    return { serverInfo: { name: 'deepseek-harness-sdk-runtime', version: '0.0.1' } }
   }
 
   /**
@@ -236,5 +259,10 @@ export class HarnessSdkJsonRpcServer {
 
   private hasAdapterFor(provider: string): boolean {
     return this.ctx.get('llm')?.listProviders().some(entry => entry.id === provider) ?? false
+  }
+
+  /** Re-read lifecycle state after an await, where another request may have started shutdown. */
+  private isShuttingDown(): boolean {
+    return this.shuttingDown
   }
 }

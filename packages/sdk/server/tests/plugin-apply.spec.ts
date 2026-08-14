@@ -170,6 +170,26 @@ describe('dsh-sdk-jsonrpc-server plugin apply', () => {
     }
   })
 
+  it('rejects a second initialize request over stdio', async () => {
+    const storageDir = await mkdtemp(join(tmpdir(), 'dsh-jsonrpc-apply-reinitialize-'))
+    vi.stubEnv('DEEPSEEK_API_KEY', 'test-key')
+    const harness = await mountPlugin(storageDir)
+    try {
+      harness.send({ jsonrpc: '2.0', id: 'init-first', method: 'initialize', params: { cwd: storageDir, provider: 'deepseek-official', model: 'first-model' } })
+      await harness.waitForFrame(frame => frame.id === 'init-first', 'first initialize response')
+
+      harness.send({ jsonrpc: '2.0', id: 'init-second', method: 'initialize', params: { cwd: '/different-workspace', provider: 'deepseek-official', model: 'second-model' } })
+      const response = await harness.waitForFrame(frame => frame.id === 'init-second', 'second initialize rejection')
+      expect(response.error).toMatchObject({
+        code: -32603,
+        message: 'SDK server is already initialized',
+      })
+    } finally {
+      await harness.dispose()
+      await rm(storageDir, { recursive: true, force: true })
+    }
+  })
+
   it('drives a session/prompt turn end-to-end and forwards session notifications as output frames', async () => {
     const storageDir = await mkdtemp(join(tmpdir(), 'dsh-jsonrpc-apply-prompt-'))
     const llmServer = await mockCompletionServer()
