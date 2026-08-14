@@ -1,0 +1,6 @@
+# Bilingual-pair consistency record (docs/i18n/README.md): the git blob hash of each
+# side as of the last confirmed-consistent state. Both languages carry equal authority;
+# after editing either side, bring the other along and re-record with:
+#   pnpm run verify-translation-pairing --write docs/essays/twenty-one-invisible-boundaries.md
+twenty-one-invisible-boundaries.md: 60b821605b3facc0be7faf261dc8e83f853c219b
+twenty-one-invisible-boundaries.zh.md: ff422804f0dea77634aacd0e4e808821a2133844
