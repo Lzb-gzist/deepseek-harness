@@ -87,6 +87,8 @@ type StatFileProbe =
   | { kind: 'absent' }
   | { kind: 'unavailable' }
 
+type RootMarkerProbe = 'present' | 'absent' | 'unavailable'
+
 function signalOptions(signal?: AbortSignal): { signal: AbortSignal } | undefined {
   return signal === undefined ? undefined : { signal }
 }
@@ -142,26 +144,28 @@ async function statFile(
   return fileSystem === undefined ? nodeStatFile(path, signal) : fsStatFile(path, fileSystem, signal)
 }
 
-async function existsAsMarker(path: string, fileSystem?: FileSystem, signal?: AbortSignal): Promise<boolean> {
+async function probeRootMarker(
+  path: string,
+  fileSystem?: FileSystem,
+  signal?: AbortSignal,
+): Promise<RootMarkerProbe> {
   if (fileSystem !== undefined) {
     try {
       const target = await fileSystem.resolve(path, signalOptions(signal))
-      return await fileSystem.stat(target, signal) !== undefined
+      return await fileSystem.stat(target, signal) === undefined ? 'absent' : 'present'
     } catch {
       signal?.throwIfAborted()
-      // TODO(root-marker-unavailable): preserve provider failure separately from
-      // absence and stop discovery; continuing upward can cross into an ancestor project.
-      return false
+      return 'unavailable'
     }
   }
   try {
     signal?.throwIfAborted()
     await stat(path)
     signal?.throwIfAborted()
-    return true
-  } catch {
+    return 'present'
+  } catch (error: unknown) {
     signal?.throwIfAborted()
-    return false
+    return isMissingPathError(error) ? 'absent' : 'unavailable'
   }
 }
 
@@ -171,7 +175,8 @@ async function existsAsMarker(path: string, fileSystem?: FileSystem, signal?: Ab
  * @param markers - child names that identify a project root.
  * @param fileSystem - optional provider used instead of host filesystem probes.
  * @param signal - cancellation for provider and host probes.
- * @returns the discovered project root, or `cwd` when no marker exists.
+ * @returns the discovered project root, the closest directory with an
+ * unavailable marker probe, or `cwd` when no marker exists.
  */
 export async function findProjectRoot(
   cwd: string,
@@ -181,9 +186,15 @@ export async function findProjectRoot(
 ): Promise<string> {
   let current = resolve(cwd)
   for (;;) {
+    let markerUnavailable = false
     for (const marker of markers) {
-      if (await existsAsMarker(join(current, marker), fileSystem, signal)) return current
+      const probe = await probeRootMarker(join(current, marker), fileSystem, signal)
+      if (probe === 'present') return current
+      if (probe === 'unavailable') markerUnavailable = true
     }
+    // A failed probe cannot prove that this directory is outside a project.
+    // Treat it as the boundary instead of crossing into an ancestor project.
+    if (markerUnavailable) return current
     const parent = dirname(current)
     if (parent === current) return resolve(cwd)
     current = parent

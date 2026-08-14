@@ -71,6 +71,8 @@ export interface Config {
 
 The user-global file is always `$DSH_HOME/AGENTS.md` with no local overlay; both candidate lists only control project scopes. `$DSH_HOME` defaults to `~/.dsh`, and configured `~`, `~/...`, and Windows-style `~\...` prefixes are expanded against the operating-system home directory. A non-positive or non-finite render budget disables both baseline and dynamic loading; configured `maxSourceBytes` must be a positive integer.
 
+Root discovery walks upward from the session working directory. A marker counts as absent only when its probe confirms that result; if no configured marker is present and any marker probe at a directory is unavailable, that directory becomes the containment boundary instead of letting discovery cross into an ancestor project.
+
 ## Budgeting And Bounded Reads
 
 Rendering preserves the most specific instruction files first. It drops whole broader files before truncating the most-specific file and emits a visible `Workspace instruction budget ...` notice naming omitted and truncated paths. The rendered bytes never exceed `maxBytes`.

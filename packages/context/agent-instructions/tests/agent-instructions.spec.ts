@@ -2235,7 +2235,7 @@ describe('workspace context request injection', () => {
     }
   })
 
-  it('treats ctx.fs marker lookup failures as absent root markers', async () => {
+  it('confines ctx.fs marker lookup failures to the current directory', async () => {
     const root = await tempRepo()
     const home = await tempRepo()
     try {
@@ -2254,6 +2254,34 @@ describe('workspace context request injection', () => {
       expect(derivedText(agent)).toContain('repo rule')
     } finally {
       await rm(root, { recursive: true, force: true })
+      await rm(home, { recursive: true, force: true })
+    }
+  })
+
+  it('does not cross an unavailable inner root marker to load ancestor instructions', async () => {
+    const sandbox = await tempRepo()
+    const home = await tempRepo()
+    const outer = join(sandbox, 'outer')
+    const project = join(outer, 'project')
+    const cwd = join(project, 'packages/app')
+    try {
+      const ctx = new Context()
+      await ctx.plugin(RecordingFileSystem)
+      const fs = ctx.fs as RecordingFileSystem
+      fs.entries.set(join(outer, '.git'), { type: 'directory' })
+      fs.entries.set(join(outer, 'AGENTS.md'), { type: 'file', content: 'outer project rule' })
+      fs.throwOnStat.add(join(project, '.git'))
+      fs.entries.set(join(project, 'AGENTS.md'), { type: 'file', content: 'inner project rule' })
+      await ctx.plugin(workspaceContext, { dshHome: home, maxBytes: 65536 })
+      const agent = stubAgent(cwd)
+
+      await composeBaselinePrefix(ctx, agent)
+
+      expect(derivedText(agent)).toContain('inner project rule')
+      expect(derivedText(agent)).not.toContain('outer project rule')
+      expect(fs.readTargets).not.toContain(join(outer, 'AGENTS.md'))
+    } finally {
+      await rm(sandbox, { recursive: true, force: true })
       await rm(home, { recursive: true, force: true })
     }
   })
