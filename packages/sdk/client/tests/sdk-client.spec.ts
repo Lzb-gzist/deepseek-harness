@@ -126,6 +126,14 @@ describe('DeepSeekHarness', () => {
     await harness.close()
   })
 
+  it('rejects start after close even when an earlier handshake succeeded', async () => {
+    const harness = harnessWith()
+    await harness.start()
+    await harness.close()
+
+    await expect(harness.start()).rejects.toThrow(TransportClosedError)
+  })
+
   it('keeps events root-scoped while streaming notifications for the session tree', async () => {
     const harness = harnessWith({ FAKE_SUBAGENT: '1' })
     const seen: HarnessNotification[] = []

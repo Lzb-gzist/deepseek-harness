@@ -10,7 +10,7 @@
 import { randomUUID } from 'node:crypto'
 import { resolve } from 'node:path'
 import type { SessionEvent } from '@deepseek-ai/dsh-session'
-import { HarnessClient, isRecord, SdkProtocolError } from './client.ts'
+import { HarnessClient, isRecord, SdkProtocolError, TransportClosedError } from './client.ts'
 import type { ContentBlock, DeepSeekHarnessOptions, HarnessClientOptions, HarnessNotification, RunResult } from './types.ts'
 
 /**
@@ -60,6 +60,7 @@ export class DeepSeekHarness implements AsyncDisposable {
    * @returns settlement of the (memoized) handshake.
    */
   start(): Promise<void> {
+    if (this.closed) return Promise.reject(new TransportClosedError('DeepSeek Harness is closed'))
     this.initialized ??= (async () => {
       try {
         this.clientInstance.start()
