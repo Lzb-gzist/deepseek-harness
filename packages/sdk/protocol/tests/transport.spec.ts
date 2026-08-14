@@ -235,7 +235,28 @@ describe('JsonRpcLineTransport', () => {
     aToB.end()
 
     await expect(pending).rejects.toThrow('JSON-RPC input closed')
+    await expect(b.request('after-eof', {})).rejects.toThrow('JSON-RPC input closed')
+    expect((b as unknown as { pending: Map<string, unknown> }).pending.size).toBe(0)
     b.close()
+  })
+
+  it('allows a fully received request to answer after input EOF', async () => {
+    const input = new PassThrough()
+    const output = new PassThrough()
+    const transport = new JsonRpcLineTransport(input, output)
+    const release = Promise.withResolvers<{ ok: true }>()
+    transport.onRequest(async () => await release.promise)
+    transport.start()
+
+    const ended = once(input, 'end')
+    input.end('{"jsonrpc":"2.0","id":1,"method":"last"}\n')
+    await ended
+    release.resolve({ ok: true })
+
+    const chunk = (await once(output, 'data'))[0] as Buffer | string
+    expect(JSON.parse(String(chunk))).toEqual({ jsonrpc: '2.0', id: 1, result: { ok: true } })
+    await expect(transport.request('after-eof', {})).rejects.toThrow('JSON-RPC input closed')
+    transport.close()
   })
 
   it('rejects pending requests when the input errors', async () => {
@@ -246,6 +267,8 @@ describe('JsonRpcLineTransport', () => {
     aToB.emit('error', new Error('input broke'))
 
     await expect(pending).rejects.toThrow('input broke')
+    await expect(b.request('after-error', {})).rejects.toThrow('input broke')
+    expect((b as unknown as { pending: Map<string, unknown> }).pending.size).toBe(0)
     b.close()
   })
 
@@ -256,6 +279,50 @@ describe('JsonRpcLineTransport', () => {
     b.close()
 
     await expect(pending).rejects.toThrow('JSON-RPC transport closed')
+  })
+
+  it('makes close terminal for later starts and outbound work', async () => {
+    const input = new PassThrough()
+    const writes: string[] = []
+    const output = new Writable({
+      write(chunk: Buffer, _encoding, callback) {
+        writes.push(String(chunk))
+        callback()
+      },
+    })
+    const transport = new JsonRpcLineTransport(input, output)
+
+    transport.close()
+
+    expect(() => { transport.start() }).toThrow('JSON-RPC transport closed')
+    expect(() => { transport.notify('too-late') }).toThrow('JSON-RPC transport closed')
+    await expect(transport.flush()).rejects.toThrow('JSON-RPC transport closed')
+    await expect(transport.request('too-late', {})).rejects.toThrow('JSON-RPC transport closed')
+    expect((transport as unknown as { pending: Map<string, unknown> }).pending.size).toBe(0)
+    expect(writes).toEqual([])
+  })
+
+  it('does not publish an in-flight incoming response after close', async () => {
+    const input = new PassThrough()
+    const output = new PassThrough()
+    const transport = new JsonRpcLineTransport(input, output)
+    const handling = Promise.withResolvers<undefined>()
+    const release = Promise.withResolvers<{ ok: true }>()
+    const writes: string[] = []
+    output.on('data', chunk => writes.push(String(chunk)))
+    transport.onRequest(async () => {
+      handling.resolve(undefined)
+      return await release.promise
+    })
+    transport.start()
+
+    input.write('{"jsonrpc":"2.0","id":1,"method":"slow"}\n')
+    await handling.promise
+    transport.close()
+    release.resolve({ ok: true })
+    await new Promise(resolve => setImmediate(resolve))
+
+    expect(writes).toEqual([])
   })
 
   it('rejects a request when writing the frame throws', async () => {

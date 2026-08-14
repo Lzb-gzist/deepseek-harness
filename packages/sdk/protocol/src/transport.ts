@@ -29,7 +29,8 @@ export class JsonRpcResponseError extends Error {
 
 /**
  * Outbound request and notification surface used by the runtime server and
- * SDK clients.
+ * SDK clients. Once the input ends, emits an error, or the transport closes,
+ * every later start or outbound operation fails with the first terminal error.
  */
 export interface JsonRpcTransportPeer {
   /**
@@ -44,6 +45,7 @@ export interface JsonRpcTransportPeer {
    * Send a notification; omitted params produce no `params` member.
    * @param method - the JSON-RPC method name.
    * @param params - the optional notification parameters object.
+   * @throws The first terminal error after input failure, EOF, or closure.
    */
   notify(method: string, params?: object): void
 }
@@ -55,14 +57,17 @@ interface PendingRequest {
 
 /**
  * Line-delimited endpoint over caller-owned streams. {@link start} attaches
- * listeners; {@link close} detaches them and rejects pending requests without
- * destroying the streams. Missing request handlers return `-32601`; handler
- * failures return `-32603`. Notifications without a handler are dropped.
+ * listeners; {@link close} permanently detaches them and rejects pending and
+ * future work without destroying the streams. Missing request handlers return
+ * `-32601`; handler failures return `-32603`. Notifications without a handler
+ * are dropped.
  */
 export class JsonRpcLineTransport implements JsonRpcTransportPeer {
   private buffer = ''
   private readonly decoder = new StringDecoder('utf8')
   private started = false
+  private terminalError: Error | undefined
+  private repliesSuppressed = false
   private requestHandler: RequestHandler | undefined
   private notificationHandler: NotificationHandler | undefined
   private readonly pending = new Map<JsonRpcId, PendingRequest>()
@@ -72,8 +77,12 @@ export class JsonRpcLineTransport implements JsonRpcTransportPeer {
     private readonly output: Writable,
   ) {}
 
-  /** Attach the input listeners and begin reading frames. Idempotent. */
+  /**
+   * Attach the input listeners and begin reading frames. Idempotent while open.
+   * @throws The first terminal error after input failure, EOF, or {@link close}.
+   */
   start(): void {
+    this.throwIfClosed()
     if (this.started) return
     this.started = true
     this.input.on('data', this.onData)
@@ -82,13 +91,12 @@ export class JsonRpcLineTransport implements JsonRpcTransportPeer {
   }
 
   /**
-   * Detach listeners and reject pending requests. Safe before {@link start}.
+   * Permanently detach listeners and reject pending requests. Safe before
+   * {@link start} and idempotent; this does not destroy caller-owned streams.
    */
   close(): void {
-    this.input.off('data', this.onData)
-    this.input.off('error', this.onInputError)
-    this.input.off('end', this.onInputEnd)
-    this.failPending(new Error('JSON-RPC transport closed'))
+    this.repliesSuppressed = true
+    this.terminate(new Error('JSON-RPC transport closed'))
   }
 
   /**
@@ -119,6 +127,7 @@ export class JsonRpcLineTransport implements JsonRpcTransportPeer {
    * @returns the result; rejects per {@link JsonRpcTransportPeer.request}.
    */
   request(method: string, params: object, signal?: AbortSignal): Promise<unknown> {
+    if (this.terminalError !== undefined) return Promise.reject(this.terminalError)
     const id = `req_${randomUUID().replaceAll('-', '')}`
     const message = { jsonrpc: '2.0', id, method, params }
     return new Promise((resolve, reject) => {
@@ -156,14 +165,17 @@ export class JsonRpcLineTransport implements JsonRpcTransportPeer {
   }
 
   notify(method: string, params?: object): void {
+    this.throwIfClosed()
     this.write(params === undefined ? { jsonrpc: '2.0', method } : { jsonrpc: '2.0', method, params })
   }
 
   /**
    * Wait for prior frame write callbacks. The empty barrier emits no bytes.
-   * @returns a promise that settles with the output write callback.
+   * @returns A promise that settles with the output write callback, or rejects
+   * immediately with the first terminal error once closed.
    */
   flush(): Promise<void> {
+    if (this.terminalError !== undefined) return Promise.reject(this.terminalError)
     return new Promise<void>((resolve, reject) => {
       this.output.write('', (error) => {
         if (error) reject(error)
@@ -189,13 +201,13 @@ export class JsonRpcLineTransport implements JsonRpcTransportPeer {
   }
 
   private readonly onInputError = (error: Error): void => {
-    this.failPending(error)
+    this.terminate(error)
   }
 
   private readonly onInputEnd = (): void => {
     this.buffer += this.decoder.end()
     this.drainLines()
-    this.failPending(new Error('JSON-RPC input closed'))
+    this.terminate(new Error('JSON-RPC input closed'))
   }
 
   private async handleLine(line: string): Promise<void> {
@@ -231,8 +243,10 @@ export class JsonRpcLineTransport implements JsonRpcTransportPeer {
     }
     try {
       const result = await handler(method, params)
+      if (this.repliesSuppressed) return
       this.write({ jsonrpc: '2.0', id, result })
     } catch (error) {
+      if (this.repliesSuppressed) return
       this.writeError(id, -32603, error instanceof Error ? error.message : String(error))
     }
   }
@@ -265,6 +279,19 @@ export class JsonRpcLineTransport implements JsonRpcTransportPeer {
     const pending = [...this.pending.values()]
     this.pending.clear()
     for (const waiter of pending) waiter.reject(error)
+  }
+
+  private terminate(error: Error): void {
+    if (this.terminalError !== undefined) return
+    this.terminalError = error
+    this.input.off('data', this.onData)
+    this.input.off('error', this.onInputError)
+    this.input.off('end', this.onInputEnd)
+    this.failPending(error)
+  }
+
+  private throwIfClosed(): void {
+    if (this.terminalError !== undefined) throw this.terminalError
   }
 }
 

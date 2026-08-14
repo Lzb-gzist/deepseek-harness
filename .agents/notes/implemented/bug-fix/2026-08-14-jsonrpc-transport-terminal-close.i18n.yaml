@@ -1,0 +1,6 @@
+# Bilingual-pair consistency record (docs/i18n/README.md): the git blob hash of each
+# side as of the last confirmed-consistent state. Both languages carry equal authority;
+# after editing either side, bring the other along and re-record with:
+#   pnpm run verify-translation-pairing --write .agents/notes/implemented/bug-fix/2026-08-14-jsonrpc-transport-terminal-close.md
+2026-08-14-jsonrpc-transport-terminal-close.md: c49f161658166285e5a189919ae10316ba01729c
+2026-08-14-jsonrpc-transport-terminal-close.zh.md: 9b63b5506890cfa66ea8aaab6ec47180c79ec115
