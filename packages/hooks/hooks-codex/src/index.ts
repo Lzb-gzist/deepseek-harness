@@ -25,6 +25,7 @@ import {
   appendHookInvoked,
   appendHookResult,
   createDetachedRuns,
+  createHookHaltController,
   DEFAULT_HOOK_TIMEOUT_MS,
   DEFAULT_STDERR_SUMMARY_MAX_CHARS,
   matchesMatcher,
@@ -103,6 +104,7 @@ export function apply(ctx: Context, config: Config): void {
   // continuation (docs/defensive-patterns.md: dispose must reach quiescence).
   const detached = createDetachedRuns()
   ctx.effect(() => () => detached.drain(), 'hooks-codex: drain detached hook runs')
+  const { applyPendingHalt, haltReason, requestAgentHalt } = createHookHaltController<Agent>()
 
   /**
    * Run and fold one configured Codex hook point.
@@ -169,8 +171,6 @@ export function apply(ctx: Context, config: Config): void {
     return mergeHookOutputs(outputs)
   }
 
-  // TODO(hook-continue-false): `merged.stop` is logged but needs a run-level halt mechanism.
-
   function contextFrom(merged: MergedHookOutcome): UserMessage | undefined {
     if (merged.additionalContext.length === 0) return undefined
     const content: ContentBlock[] = merged.additionalContext.map(text => ({ type: 'text', text }))
@@ -188,6 +188,7 @@ export function apply(ctx: Context, config: Config): void {
   ctx.on('agent/session-start', ({ agent, source }) => {
     detached.track(runPoint('SessionStart', source, { ...base(ctx, agent, 'SessionStart', model), source }, { agent, plainStdoutAsContext: true, signal: detached.signal })
       .then((merged) => {
+        if (requestAgentHalt('SessionStart', merged, agent)) return
         const context = contextFrom(merged)
         if (context) agent.inject(context)
       })
@@ -197,6 +198,7 @@ export function apply(ctx: Context, config: Config): void {
 
   // UserPromptSubmit → PreStepDecision. Codex supports reject, not rewrite or ask.
   ctx.on('agent/pre-step', async ({ agent, messages, turn, signal }, next): Promise<PreStepDecision> => {
+    if (applyPendingHalt(agent)) return { kind: 'reject' }
     if (messages.length === 0) return next()
     const payload = {
       ...base(ctx, agent, 'UserPromptSubmit', model),
@@ -207,6 +209,7 @@ export function apply(ctx: Context, config: Config): void {
       agent, turn, plainStdoutAsContext: true, signal,
     })
     /* jscpd:ignore-start */
+    if (requestAgentHalt('UserPromptSubmit', merged, agent)) return { kind: 'reject' }
     if (merged.decision === 'deny') {
       return { kind: 'reject' }
     }
@@ -226,6 +229,10 @@ export function apply(ctx: Context, config: Config): void {
     const turn = lastTurn(exec.agent)
     const merged = await runPoint('PreToolUse', exec.name, preToolPayload(ctx, exec, model), { ...exec.agent ? { agent: exec.agent } : {}, turn, signal: exec.signal })
     /* jscpd:ignore-end */
+    if (merged.stop) {
+      if (exec.agent !== undefined) requestAgentHalt('PreToolUse', merged, exec.agent)
+      return { kind: 'deny', reason: haltReason('PreToolUse', merged) }
+    }
     if (merged.decision === 'deny') return { kind: 'deny', reason: merged.reason ?? 'blocked by PreToolUse hook' }
     return next()
   })
@@ -235,6 +242,10 @@ export function apply(ctx: Context, config: Config): void {
     const turn = lastTurn(exec.agent)
     /* jscpd:ignore-start */
     const merged = await runPoint('PostToolUse', exec.name, postToolPayload(ctx, exec, result, model), { ...exec.agent ? { agent: exec.agent } : {}, turn, signal: exec.signal })
+    if (merged.stop) {
+      if (exec.agent !== undefined) requestAgentHalt('PostToolUse', merged, exec.agent)
+      return { kind: 'accept' }
+    }
     const context = contextFrom(merged)
     if (merged.decision === 'deny') {
       return { kind: 'block', feedback: [{ type: 'text', text: merged.reason ?? 'blocked by PostToolUse hook' }], ...context ? { additionalContexts: [context] } : {} }
@@ -260,6 +271,7 @@ export function apply(ctx: Context, config: Config): void {
   ctx.on('agent/turn-stopping', async ({ agent, turn, signal }): Promise<void> => {
     const merged = await runPoint('Stop', '', { ...turnBase(ctx, agent, 'Stop', model), stop_hook_active: false, last_assistant_message: null }, { agent, turn, signal })
     /* jscpd:ignore-end */
+    if (requestAgentHalt('Stop', merged, agent)) return
     if (merged.decision === 'deny') {
       // A blocking Stop hook forces continuation; a block with no reason (exit 2,
       // empty stderr) still forces it — fall back to a generic steering line

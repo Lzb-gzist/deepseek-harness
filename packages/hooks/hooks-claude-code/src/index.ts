@@ -17,11 +17,13 @@ import { createUserMessage } from '@deepseek-ai/dsh-llm'
 import type { ContentBlock, MessageSource } from '@deepseek-ai/dsh-llm'
 import type { UserMessage } from '@deepseek-ai/dsh-session'
 import type {} from '@deepseek-ai/dsh-session-persistence'
+import { carrierKeyOf } from '@deepseek-ai/dsh-scope'
 import type { PostToolDecision, PreToolDecision, ToolExecution, ToolExecutionResult } from '@deepseek-ai/dsh-tools'
 import {
   appendHookInvoked,
   appendHookResult,
   createDetachedRuns,
+  createHookHaltController,
   DEFAULT_HOOK_TIMEOUT_MS,
   DEFAULT_STDERR_SUMMARY_MAX_CHARS,
   matchesMatcher,
@@ -124,6 +126,7 @@ export function apply(ctx: Context, config: Config): void {
   // end; a producer that can omit it must provide another release edge.
   const subagentChildren = new Map<SubagentRunId, Agent>()
   ctx.effect(() => () => detached.drain(), 'hooks-claude-code: drain detached hook runs')
+  const { applyPendingHalt, haltReason, requestAgentHalt } = createHookHaltController<Agent>()
 
   /**
    * Run every command hook configured for `point` whose matcher selects
@@ -186,8 +189,6 @@ export function apply(ctx: Context, config: Config): void {
     return mergeHookOutputs(outputs)
   }
 
-  // TODO(hook-continue-false): `merged.stop` is logged but needs a run-level halt mechanism.
-
   /** Build additional model context from hook output, or return undefined when empty. */
   function contextFrom(merged: MergedHookOutcome): UserMessage | undefined {
     if (merged.additionalContext.length === 0) return undefined
@@ -206,6 +207,7 @@ export function apply(ctx: Context, config: Config): void {
   ctx.on('agent/session-start', ({ agent, source }) => {
     detached.track(runPoint('SessionStart', source, sessionStartPayload(ctx, agent, source), { agent, signal: detached.signal })
       .then((merged) => {
+        if (requestAgentHalt('SessionStart', merged, agent)) return
         const context = contextFrom(merged)
         if (context) agent.inject(context)
       })
@@ -217,9 +219,11 @@ export function apply(ctx: Context, config: Config): void {
   // --- UserPromptSubmit → PreStepDecision. The prompt text is the payload; no
   // matcher subject (CC ignores matchers for this event). ---
   ctx.on('agent/pre-step', async ({ agent, messages, turn, signal }, next): Promise<PreStepDecision> => {
+    if (applyPendingHalt(agent)) return { kind: 'reject' }
     if (messages.length === 0) return next()
     const content = messages.flatMap(message => message.content)
     const merged = await runPoint('UserPromptSubmit', '', promptPayload(ctx, agent, content), { agent, turn, signal })
+    if (requestAgentHalt('UserPromptSubmit', merged, agent)) return { kind: 'reject' }
     if (merged.decision === 'deny') {
       return { kind: 'reject' }
     }
@@ -238,7 +242,15 @@ export function apply(ctx: Context, config: Config): void {
   ctx.on('tools/pre-execute', async (exec, next): Promise<PreToolDecision> => {
     const turn = lastTurn(exec.agent)
     const merged = await runPoint('PreToolUse', exec.name, preToolPayload(ctx, exec), { ...exec.agent ? { agent: exec.agent } : {}, turn, signal: exec.signal })
+    // Both dialects map the shared stop bit to the same pre-tool denial; CC's
+    // permission-specific ask behavior diverges immediately below.
+    /* jscpd:ignore-start */
+    if (merged.stop) {
+      if (exec.agent !== undefined) requestAgentHalt('PreToolUse', merged, exec.agent)
+      return { kind: 'deny', reason: haltReason('PreToolUse', merged) }
+    }
     if (merged.decision === 'deny') return { kind: 'deny', reason: merged.reason ?? 'blocked by PreToolUse hook' }
+    /* jscpd:ignore-end */
     if (merged.decision === 'ask') return { kind: 'ask', ...merged.reason !== undefined ? { reason: merged.reason } : {} }
     return next()
   })
@@ -247,6 +259,10 @@ export function apply(ctx: Context, config: Config): void {
   ctx.on('tools/post-execute', async (exec, result, next): Promise<PostToolDecision> => {
     const turn = lastTurn(exec.agent)
     const merged = await runPoint('PostToolUse', exec.name, postToolPayload(ctx, exec, result), { ...exec.agent ? { agent: exec.agent } : {}, turn, signal: exec.signal })
+    if (merged.stop) {
+      if (exec.agent !== undefined) requestAgentHalt('PostToolUse', merged, exec.agent)
+      return { kind: 'accept' }
+    }
     const context = contextFrom(merged)
     if (merged.decision === 'deny') {
       return { kind: 'block', feedback: [{ type: 'text', text: merged.reason ?? 'blocked by PostToolUse hook' }], ...context ? { additionalContexts: [context] } : {} }
@@ -269,6 +285,7 @@ export function apply(ctx: Context, config: Config): void {
   // TODO(stop-loop-guard): cap consecutive forced continuations; hooks must self-limit meanwhile.
   ctx.on('agent/turn-stopping', async ({ agent, turn, signal }): Promise<void> => {
     const merged = await runPoint('Stop', '', stopPayload(ctx, agent), { agent, turn, signal })
+    if (requestAgentHalt('Stop', merged, agent)) return
     if (merged.decision === 'deny') {
       // A blocking Stop hook forces continuation.
       const text = merged.reason ?? 'continue: blocked by Stop hook'
@@ -276,22 +293,31 @@ export function apply(ctx: Context, config: Config): void {
     }
   })
 
-  // SubagentStart may inject child context; SubagentStop only observes. Both
-  // use the live child's workspace and the generic agent-type matcher subject.
-  ctx.on('subagent/start', (info) => {
+  // SubagentStart may inject child context; SubagentStop otherwise observes.
+  // A lifecycle halt targets the scoped parent. Both hooks use the live child's
+  // workspace and the generic agent-type matcher subject.
+  ctx.on('subagent/start', function (info) {
+    const parent = carrierKeyOf(this) as Agent | undefined
     const child = ctx.get('agents')?.get(info.id)
     if (child !== undefined) subagentChildren.set(info.runId, child)
     detached.track(runPoint('SubagentStart', SUBAGENT_TYPE, subagentPayload(ctx, 'SubagentStart', info, child), { ...child ? { agent: child } : {}, signal: detached.signal })
       .then((merged) => {
+        const haltTarget = parent ?? child
+        if (haltTarget && requestAgentHalt('SubagentStart', merged, haltTarget)) return
         const context = contextFrom(merged)
         if (context && child) child.inject(context)
       })
       .catch((error: unknown) => { ctx.logger.warn(`hooks-claude-code: SubagentStart hook failed: ${String(error)}`) }))
   })
-  ctx.on('subagent/end', (info) => {
+  ctx.on('subagent/end', function (info) {
+    const parent = carrierKeyOf(this) as Agent | undefined
     const child = subagentChildren.get(info.runId) ?? ctx.get('agents')?.get(info.id)
     subagentChildren.delete(info.runId)
-    detached.track(runPoint('SubagentStop', SUBAGENT_TYPE, subagentPayload(ctx, 'SubagentStop', info, child), { ...child ? { agent: child } : {}, signal: detached.signal }))
+    detached.track(runPoint('SubagentStop', SUBAGENT_TYPE, subagentPayload(ctx, 'SubagentStop', info, child), { ...child ? { agent: child } : {}, signal: detached.signal })
+      .then((merged) => {
+        const haltTarget = parent ?? child
+        if (haltTarget) requestAgentHalt('SubagentStop', merged, haltTarget)
+      }))
   })
 }
 

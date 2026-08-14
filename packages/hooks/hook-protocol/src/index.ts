@@ -23,3 +23,5 @@ export { appendHookInvoked, appendHookResult, DEFAULT_STDERR_SUMMARY_MAX_CHARS, 
 export type { HookInvocation, HookResultRecord } from './events.ts'
 export { createDetachedRuns } from './detached.ts'
 export type { DetachedRuns } from './detached.ts'
+export { createHookHaltController } from './halt.ts'
+export type { HookHaltAgent, HookHaltController } from './halt.ts'

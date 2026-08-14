@@ -200,6 +200,64 @@ export function defineCoverageCases(group: CoverageGroup): void {
   })
 
   if (group === 'stop') describe('hooks-claude-code coverage — Stop continuation + subagent inject/catch', () => {
+    it('Stop continue:false aborts instead of steering another step', async () => {
+      const d = dir()
+      const s = sh(d, 'stop.sh', '#!/usr/bin/env bash\necho \'{"continue":false,"stopReason":"stop halt","decision":"block","reason":"must not steer"}\'\n')
+      const path = hooks(d, { Stop: [{ hooks: [{ type: 'command', command: s }] }] })
+      const adapter = new MockAdapter([textResponse('one'), textResponse('must not run')])
+      const ctx = await harness(path, adapter)
+      const agent = ctx.agentLoop.create(SessionId('a1'), { provider: 'mock', model: 'mock' })
+      agent.followup(createUserMessage({ content: [{ type: 'text', text: 'go' }], source: { kind: 'user' } }))
+      await waitForIdle(ctx, agent)
+      expect(adapter.requests).toHaveLength(1)
+      const turnEnd = events(agent).findLast(e => e.type === 'turn/end')
+      expect(turnEnd?.type === 'turn/end' && turnEnd.data.reason).toEqual({
+        kind: 'aborted',
+        reason: { kind: 'hook', reason: 'stop halt' },
+      })
+    })
+
+    it('SessionStart continue:false aborts an active first prompt when the detached hook resolves', async () => {
+      const d = dir()
+      const s = sh(d, 'start.sh', '#!/usr/bin/env bash\nsleep 0.1\necho \'{"continue":false}\'\n')
+      const path = hooks(d, { SessionStart: [{ hooks: [{ type: 'command', command: s }] }] })
+      const adapter = new MockAdapter(['hang'])
+      const ctx = await harness(path, adapter)
+      const agent = ctx.agentLoop.create(SessionId('a1'), { provider: 'mock', model: 'mock' })
+      agent.followup(createUserMessage({ content: [{ type: 'text', text: 'go' }], source: { kind: 'user' } }))
+      await waitForIdle(ctx, agent)
+      expect(adapter.requests).toHaveLength(1)
+      const turnEnd = events(agent).findLast(e => e.type === 'turn/end')
+      expect(turnEnd?.type === 'turn/end' && turnEnd.data.reason).toEqual({
+        kind: 'aborted',
+        reason: { kind: 'hook', reason: 'stopped by SessionStart hook' },
+      })
+    })
+
+    it('SubagentStop continue:false cancels the scoped delegating parent, not the settled child', async () => {
+      const d = dir()
+      const s = sh(d, 'stop.sh', '#!/usr/bin/env bash\necho \'{"continue":false,"stopReason":"child stop halt"}\'\n')
+      const path = hooks(d, { SubagentStop: [{ hooks: [{ type: 'command', command: s }] }] })
+      const adapter = new MockAdapter(['hang'])
+      const ctx = await harness(path, adapter)
+      const parent = ctx.agentLoop.create(SessionId('parent'), { provider: 'mock', model: 'mock' })
+      parent.followup(createUserMessage({ content: [{ type: 'text', text: 'go' }], source: { kind: 'user' } }))
+      await waitFor(() => adapter.requests.length === 1)
+      ctx.emit(scopeTarget(ctx as unknown as SubagentRuntime, parent), 'subagent/end', {
+        runId: SubagentRunId('run-stop-halt'),
+        provider: 'p',
+        id: SessionId('settled-child'),
+        local: false,
+        stopReason: 'completed',
+      })
+      await waitForIdle(ctx, parent)
+      const turnEnd = events(parent).findLast(e => e.type === 'turn/end')
+      expect(turnEnd?.type === 'turn/end' && turnEnd.data.reason).toEqual({
+        kind: 'aborted',
+        reason: { kind: 'hook', reason: 'child stop halt' },
+      })
+    })
+
     it('a Stop hook that blocks (exit 2) forces the turn to continue (CC dialect)', async () => {
       const d = dir()
       const marker = join(d, 'fired')
@@ -415,9 +473,24 @@ export function defineCoverageCases(group: CoverageGroup): void {
   })
 
   if (group === 'context') describe('hooks-claude-code coverage — continue:false, context arm, no-cwd', () => {
-    it('a {"continue":false} hook is RECORDED as decision "stop" but does not halt the run (TODO(hook-continue-false))', async () => {
-    // The extension points cannot yet honor `continue:false` as a hard halt. The log must still record the
-    // stop decision while execution and the turn continue normally.
+    it('UserPromptSubmit continue:false aborts before the first model request', async () => {
+      const d = dir()
+      const s = sh(d, 'stop.sh', '#!/usr/bin/env bash\necho \'{"continue":false,"stopReason":"prompt halt"}\'\n')
+      const path = hooks(d, { UserPromptSubmit: [{ hooks: [{ type: 'command', command: s }] }] })
+      const adapter = new MockAdapter([textResponse('must not run')])
+      const ctx = await harness(path, adapter)
+      const agent = ctx.agentLoop.create(SessionId('a1'), { provider: 'mock', model: 'mock' })
+      agent.followup(createUserMessage({ content: [{ type: 'text', text: 'go' }], source: { kind: 'user' } }))
+      await waitForIdle(ctx, agent)
+      expect(adapter.requests).toHaveLength(0)
+      const turnEnd = events(agent).findLast(e => e.type === 'turn/end')
+      expect(turnEnd?.type === 'turn/end' && turnEnd.data.reason).toEqual({
+        kind: 'aborted',
+        reason: { kind: 'hook', reason: 'prompt halt' },
+      })
+    })
+
+    it('a {"continue":false} PreToolUse hook halts the run before tool dispatch', async () => {
       const d = dir()
       const s = sh(d, 'stop.sh', '#!/usr/bin/env bash\necho \'{"continue":false,"stopReason":"halt"}\'\n')
       const path = hooks(d, { PreToolUse: [{ hooks: [{ type: 'command', command: s }] }] })
@@ -430,9 +503,33 @@ export function defineCoverageCases(group: CoverageGroup): void {
       await waitForIdle(ctx, agent)
       const res = events(agent).find(e => e.type === 'hook/result')
       expect(res?.type === 'hook/result' && res.data.decision).toBe('stop') // recorded
-      expect(ran).toBe(true) // NOT honored: the tool still ran (halt is deferred)
+      expect(ran).toBe(false)
       const turnEnd = events(agent).findLast(e => e.type === 'turn/end')
-      expect(turnEnd?.type === 'turn/end' && turnEnd.data.reason.kind).toBe('completed') // ran to completion
+      expect(turnEnd?.type === 'turn/end' && turnEnd.data.reason).toEqual({
+        kind: 'aborted',
+        reason: { kind: 'hook', reason: 'halt' },
+      })
+    })
+
+    it('PostToolUse continue:false preserves the result and aborts before another model request', async () => {
+      const d = dir()
+      const s = sh(d, 'stop.sh', '#!/usr/bin/env bash\necho \'{"continue":false,"stopReason":"post halt"}\'\n')
+      const path = hooks(d, { PostToolUse: [{ hooks: [{ type: 'command', command: s }] }] })
+      const adapter = new MockAdapter([toolCallResponse('c1', 'echo', {}), textResponse('must not run')])
+      const ctx = await harness(path, adapter)
+      let ran = false
+      ctx.tools.register(defineContentToolFixture({ name: 'echo', description: 'e', parameters: {}, async execute() { ran = true; return [{ type: 'text', text: 'ok' }] } }))
+      const agent = ctx.agentLoop.create(SessionId('a1'), { provider: 'mock', model: 'mock' })
+      agent.followup(createUserMessage({ content: [{ type: 'text', text: 'go' }], source: { kind: 'user' } }))
+      await waitForIdle(ctx, agent)
+      expect(ran).toBe(true)
+      expect(adapter.requests).toHaveLength(1)
+      expect(events(agent).some(e => e.type === 'tool/result')).toBe(true)
+      const turnEnd = events(agent).findLast(e => e.type === 'turn/end')
+      expect(turnEnd?.type === 'turn/end' && turnEnd.data.reason).toEqual({
+        kind: 'aborted',
+        reason: { kind: 'hook', reason: 'post halt' },
+      })
     })
 
     it('a PostToolUse hook that BOTH blocks AND attaches additionalContext', async () => {
