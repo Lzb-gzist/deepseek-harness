@@ -11,6 +11,7 @@ import { isAbsolute, join, relative, resolve as resolvePath } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { afterEach, describe, expect, it } from 'vitest'
 import {
+  DEFAULT_MAX_STDERR_LINE_BYTES,
   DeepSeekHarness,
   HarnessClient,
   HarnessSession,
@@ -494,6 +495,67 @@ describe('wire payload validation', () => {
 })
 
 describe('stderr tail bound', () => {
+  it('exports the default and rejects invalid byte limits before spawn', () => {
+    expect(DEFAULT_MAX_STDERR_LINE_BYTES).toBe(64 * 1024)
+    for (const value of [0, -1, 1.5, Number.NaN, Number.POSITIVE_INFINITY]) {
+      expect(() => new HarnessClient(fakeLaunch({}, { maxStderrLineBytes: value })))
+        .toThrow('maxStderrLineBytes must be a positive safe integer')
+    }
+  })
+
+  it('bounds one oversized stderr line and preserves the following diagnostic', async () => {
+    const client = new HarnessClient(fakeLaunch({
+      FAKE_OVERSIZED_STDERR_BYTES: '65537',
+      FAKE_STDERR_AFTER: 'useful diagnostic after oversized line',
+      FAKE_EXIT_BEFORE_INIT: '1',
+    }))
+    cleanups.push(() => client.close())
+    const failure = await client.initialize({ cwd: process.cwd(), provider: 'p', model: 'm' }).then(
+      () => { throw new Error('initialize unexpectedly succeeded') },
+      (error: unknown) => error,
+    )
+    const text = String(failure)
+    expect(text.length).toBeLessThan(1_024)
+    expect(text).toContain('stderr line omitted: exceeded 65536 bytes')
+    expect(text).toContain('useful diagnostic after oversized line')
+  })
+
+  it('applies a caller-supplied stderr byte limit', async () => {
+    const client = new HarnessClient(fakeLaunch({
+      FAKE_OVERSIZED_STDERR_BYTES: '5',
+      FAKE_EXIT_BEFORE_INIT: '1',
+    }, { maxStderrLineBytes: 4 }))
+    cleanups.push(() => client.close())
+    const failure = await client.initialize({ cwd: process.cwd(), provider: 'p', model: 'm' }).then(
+      () => { throw new Error('initialize unexpectedly succeeded') },
+      (error: unknown) => error,
+    )
+    expect(String(failure)).toContain('stderr line omitted: exceeded 4 bytes')
+  })
+
+  it('counts UTF-8 bytes and accepts a line exactly at the boundary', async () => {
+    const exact = new HarnessClient(fakeLaunch({
+      FAKE_STDERR: 'éé',
+      FAKE_EXIT_BEFORE_INIT: '1',
+    }, { maxStderrLineBytes: 4 }))
+    cleanups.push(() => exact.close())
+    const exactFailure = await exact.initialize({ cwd: process.cwd(), provider: 'p', model: 'm' }).catch(
+      (error: unknown) => error,
+    )
+    expect(String(exactFailure)).toContain('éé')
+    expect(String(exactFailure)).not.toContain('stderr line omitted')
+
+    const oversized = new HarnessClient(fakeLaunch({
+      FAKE_STDERR: 'ééx',
+      FAKE_EXIT_BEFORE_INIT: '1',
+    }, { maxStderrLineBytes: 4 }))
+    cleanups.push(() => oversized.close())
+    const oversizedFailure = await oversized.initialize({ cwd: process.cwd(), provider: 'p', model: 'm' }).catch(
+      (error: unknown) => error,
+    )
+    expect(String(oversizedFailure)).toContain('stderr line omitted: exceeded 4 bytes')
+  })
+
   it('keeps only the newest lines up to the limit', async () => {
     const manyLines = Array.from({ length: 450 }, (_, i) => `line-${i}`).join('\n')
     const client = new HarnessClient(fakeLaunch({ FAKE_STDERR: manyLines, FAKE_EXIT_BEFORE_INIT: '1' }))

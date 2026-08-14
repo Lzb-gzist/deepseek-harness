@@ -42,6 +42,8 @@ export interface HarnessClientOptions {
   disposeEofGraceMs?: number
   /** Termination confirmation window (ms) after SIGTERM/SIGKILL during `close()` (default 3000). */
   disposeGraceMs?: number
+  /** Maximum UTF-8 bytes retained for one runtime stderr line (default 64 KiB). */
+  maxStderrLineBytes?: number
 }
 
 /** Options for the high-level {@link DeepSeekHarness} wrapper. */

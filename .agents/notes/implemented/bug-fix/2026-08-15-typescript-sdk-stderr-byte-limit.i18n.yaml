@@ -1,0 +1,6 @@
+# Bilingual-pair consistency record (docs/i18n/README.md): the git blob hash of each
+# side as of the last confirmed-consistent state. Both languages carry equal authority;
+# after editing either side, bring the other along and re-record with:
+#   pnpm run verify-translation-pairing --write .agents/notes/implemented/bug-fix/2026-08-15-typescript-sdk-stderr-byte-limit.md
+2026-08-15-typescript-sdk-stderr-byte-limit.md: ab765004840fa1bffeeac604715a6bd40cedf074
+2026-08-15-typescript-sdk-stderr-byte-limit.zh.md: eb347a540bbe6ff7d372fa6101973e67864ec6cb

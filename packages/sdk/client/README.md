@@ -33,6 +33,12 @@ The protocol client under the owned-run API: explicit `start()`/`initialize()`/`
 
 `HarnessClientOptions.env` replaces the child environment entirely when given (`undefined` inherits the parent's); callers own credential policy — `scrubbedParentEnv` from `dsh-subprocess` is the shared scrub base for isolation-minded launches.
 
+## Bound runtime diagnostics
+
+The client keeps the latest 400 stderr lines from the runtime so transport failures carry useful context. One line is limited to 64 KiB of UTF-8 bytes by default. The reader applies the boundary to raw bytes before decoding: when a line first exceeds it, the retained prefix is released, the remainder is discarded through its newline, and one compact omission marker enters the tail. Reading then resumes at the next line, including after chunk or multibyte-character boundaries. An oversized final line without a newline receives the same marker when stderr closes.
+
+Set the positive safe integer `launch.maxStderrLineBytes` (`maxStderrLineBytes` on `HarnessClientOptions`) only when a runtime needs another boundary. `DEFAULT_MAX_STDERR_LINE_BYTES` exports the shipped value. Raising the limit increases the memory and exception text retained for one diagnostic; lowering it can omit a useful long line. This option controls stderr diagnostics only and does not change JSON-RPC frames on stdout.
+
 ## Model Experience
 
 None, as this is a client-process library; the model runs in the spawned runtime, whose experience is owned by the plugins its `cordis.yml` composes.

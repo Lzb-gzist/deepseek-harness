@@ -27,6 +27,9 @@ import type { HarnessClientOptions, HarnessNotification, NotificationFilter } fr
 /** Retained stderr lines used to diagnose an unexpected runtime death. */
 const STDERR_TAIL_LIMIT = 400
 
+/** Shipped UTF-8 byte ceiling for one runtime diagnostic line. */
+export const DEFAULT_MAX_STDERR_LINE_BYTES = 64 * 1024
+
 /** Grace for the runtime's stdio streams to settle after its exit edge. */
 const STREAM_SETTLE_MS = 100
 
@@ -192,9 +195,14 @@ export class HarnessClient {
   private spawnError: Error | undefined
   private streamsSettled: Promise<void> = Promise.resolve()
   private closeTask: Promise<void> | undefined
+  private readonly maxStderrLineBytes: number
 
   /** @param options - launch spec, complete child environment, and timeouts. */
-  constructor(readonly options: HarnessClientOptions) {}
+  constructor(readonly options: HarnessClientOptions) {
+    this.maxStderrLineBytes = validateMaxStderrLineBytes(
+      options.maxStderrLineBytes ?? DEFAULT_MAX_STDERR_LINE_BYTES,
+    )
+  }
 
   /**
    * Spawn the runtime subprocess and start reading frames. Idempotent while
@@ -221,15 +229,9 @@ export class HarnessClient {
     // The timing of that race is not deterministically reproducible.
     /* v8 ignore next */
     child.stdin.on('error', () => {})
-    let stderrBuffer = ''
-    child.stderr.setEncoding('utf8')
-    child.stderr.on('data', (chunk: string) => {
-      stderrBuffer += chunk
-      const newline = stderrBuffer.lastIndexOf('\n')
-      if (newline >= 0) {
-        this.appendStderr(stderrBuffer.slice(0, newline).split('\n'))
-        stderrBuffer = stderrBuffer.slice(newline + 1)
-      }
+    const stderr = new BoundedStderrLines(this.maxStderrLineBytes)
+    child.stderr.on('data', (chunk: Buffer | string) => {
+      this.appendStderr(stderr.push(typeof chunk === 'string' ? Buffer.from(chunk) : chunk))
     })
     let signalStreamsSettled!: () => void
     this.streamsSettled = new Promise((resolve) => { signalStreamsSettled = resolve })
@@ -238,7 +240,7 @@ export class HarnessClient {
       if (settled.stderr && settled.exited) signalStreamsSettled()
     }
     child.stderr.once('close', () => {
-      if (stderrBuffer.length > 0) this.appendStderr([stderrBuffer])
+      this.appendStderr(stderr.end())
       settled.stderr = true
       maybeSettle()
     })
@@ -457,6 +459,60 @@ export class HarnessClient {
   }
 }
 
+/** Incrementally frame stderr without retaining one unbounded physical line. */
+class BoundedStderrLines {
+  private buffer = Buffer.alloc(0)
+  private discardingOversizedLine = false
+
+  constructor(private readonly maxLineBytes: number) {}
+
+  /** Consume one stream chunk and return complete diagnostics or omission markers. */
+  push(chunk: Buffer): string[] {
+    const lines: string[] = []
+    let offset = 0
+    while (offset < chunk.length) {
+      const newline = chunk.indexOf(0x0A, offset)
+      const end = newline < 0 ? chunk.length : newline
+      if (!this.discardingOversizedLine) {
+        const segment = chunk.subarray(offset, end)
+        if (this.buffer.length + segment.length > this.maxLineBytes) {
+          this.buffer = Buffer.alloc(0)
+          if (newline < 0) this.discardingOversizedLine = true
+          else lines.push(this.omissionMarker())
+        } else {
+          this.buffer = Buffer.concat([this.buffer, segment])
+          if (newline >= 0) {
+            lines.push(this.buffer.toString('utf8'))
+            this.buffer = Buffer.alloc(0)
+          }
+        }
+      } else if (newline >= 0) {
+        this.discardingOversizedLine = false
+        lines.push(this.omissionMarker())
+      }
+      if (newline < 0) break
+      offset = newline + 1
+    }
+    return lines
+  }
+
+  /** Flush one final unterminated line when stderr closes. */
+  end(): string[] {
+    if (this.discardingOversizedLine) {
+      this.discardingOversizedLine = false
+      return [this.omissionMarker()]
+    }
+    if (this.buffer.length === 0) return []
+    const line = this.buffer.toString('utf8')
+    this.buffer = Buffer.alloc(0)
+    return [line]
+  }
+
+  private omissionMarker(): string {
+    return `stderr line omitted: exceeded ${this.maxLineBytes} bytes`
+  }
+}
+
 /**
  * Whether `value` is a plain JSON object (the wire-boundary shape probe).
  * @param value - the wire value to probe.
@@ -470,4 +526,12 @@ export function isRecord(value: unknown): value is Record<string, unknown> {
 function errorMessage(error: unknown): string {
   /* v8 ignore next -- the transport and dispose ladder reject only with Errors */
   return error instanceof Error ? error.message : String(error)
+}
+
+/** Validate the public diagnostic-line boundary before a subprocess starts. */
+function validateMaxStderrLineBytes(value: number): number {
+  if (!Number.isSafeInteger(value) || value <= 0) {
+    throw new TypeError(`maxStderrLineBytes must be a positive safe integer, got ${JSON.stringify(value)}`)
+  }
+  return value
 }

@@ -41,6 +41,8 @@
  * - `FAKE_EXIT_BEFORE_INIT`: exit 3 immediately (spawn-then-die probe).
  * - `FAKE_STDERR`: write this line to stderr at boot (diagnostics-tail probe).
  * - `FAKE_STDERR_NO_NEWLINE`: write this to stderr WITHOUT a newline (buffer-flush probe).
+ * - `FAKE_OVERSIZED_STDERR_BYTES`: write one stderr line containing this many
+ *   `x` bytes, followed by `FAKE_STDERR_AFTER` on the next line.
  * - `FAKE_RECORD_INIT`: append each `initialize` params JSON to this file (handshake probe).
  */
 
@@ -52,6 +54,16 @@ const env = process.env
 
 if (env.FAKE_STDERR !== undefined) process.stderr.write(`${env.FAKE_STDERR}\n`)
 if (env.FAKE_STDERR_NO_NEWLINE !== undefined) process.stderr.write(env.FAKE_STDERR_NO_NEWLINE)
+if (env.FAKE_OVERSIZED_STDERR_BYTES !== undefined) {
+  const writeStderr = (text: string): Promise<void> => new Promise((resolve, reject) => {
+    process.stderr.write(text, (error) => {
+      if (error) reject(error)
+      else resolve()
+    })
+  })
+  await writeStderr(`${'x'.repeat(Number(env.FAKE_OVERSIZED_STDERR_BYTES))}\n`)
+  await writeStderr(`${env.FAKE_STDERR_AFTER ?? 'useful diagnostic after oversized line'}\n`)
+}
 if (env.FAKE_EXIT_BEFORE_INIT !== undefined) process.exit(3)
 
 if (env.FAKE_IGNORE_EOF !== undefined) {

@@ -33,6 +33,12 @@ console.log(result.finalResponse)
 
 `HarnessClientOptions.env` 给定时整体替换子进程环境（`undefined` 原样继承父进程环境）；凭据策略归调用方——`dsh-subprocess` 的 `scrubbedParentEnv` 是面向隔离启动的共享擦除基底。
 
+## 限制运行时诊断
+
+客户端会保留运行时最新 400 行 stderr，使传输失败携带有用上下文。默认情况下，一行最多包含 64 KiB UTF-8 字节。读取器在解码前对原始字节执行边界：某行首次超限时，已保留前缀立即释放，剩余内容持续丢弃至换行符，诊断尾部只加入一条紧凑的省略标记。随后从下一行恢复读取，数据块边界或多字节字符边界都不会改变该语义。stderr 关闭时，未带换行符的超限末行也会得到相同标记。
+
+只有运行时确实需要其他边界时，才应把正安全整数 `launch.maxStderrLineBytes`（底层为 `HarnessClientOptions.maxStderrLineBytes`）设为不同值。`DEFAULT_MAX_STDERR_LINE_BYTES` 导出交付默认值。提高限制会增加一条诊断可能保留的内存和异常文本；降低限制可能省略有用的长行。这个选项只控制 stderr 诊断，不改变 stdout 上的 JSON-RPC 帧。
+
 ## 模型体验
 
 无，因为这是一个客户端进程库；模型运行在 spawn 出的运行时中，其体验由该运行时的 `cordis.yml` 所组合的插件决定。
