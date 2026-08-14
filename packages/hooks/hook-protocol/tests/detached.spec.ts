@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest'
-import { createDetachedRuns } from '@deepseek-ai/dsh-hook-protocol'
+import { createDetachedRuns, waitForTrackedRun } from '@deepseek-ai/dsh-hook-protocol'
 
 /** A promise settled from outside, so a test controls exactly when a tracked run finishes. */
 function deferred(): { promise: Promise<void>; resolve: () => void; reject: (error: Error) => void } {
@@ -64,5 +64,35 @@ describe('createDetachedRuns', () => {
     run.promise.catch(() => {})
     run.reject(new Error('hook run boom'))
     await expect(detached.drain()).resolves.toBeUndefined()
+  })
+})
+
+describe('waitForTrackedRun', () => {
+  it('returns the tracked run value and removes its abort listener', async () => {
+    const controller = new AbortController()
+    await expect(waitForTrackedRun(Promise.resolve('ready'), controller.signal)).resolves.toBe('ready')
+    controller.abort(new Error('late abort must be inert'))
+  })
+
+  it('rejects with the exact wait reason without cancelling the tracked run', async () => {
+    const detached = createDetachedRuns()
+    const run = Promise.withResolvers<string>()
+    detached.track(run.promise)
+    const controller = new AbortController()
+    const reason = { kind: 'cancelled-turn' }
+    const waiting = waitForTrackedRun(run.promise, controller.signal)
+    controller.abort(reason)
+    await expect(waiting).rejects.toBe(reason)
+
+    run.resolve('still available')
+    await expect(run.promise).resolves.toBe('still available')
+    await expect(detached.drain()).resolves.toBeUndefined()
+  })
+
+  it('rejects immediately with a pre-aborted signal reason', async () => {
+    const controller = new AbortController()
+    const reason = new Error('already cancelled')
+    controller.abort(reason)
+    await expect(waitForTrackedRun(Promise.resolve('unused'), controller.signal)).rejects.toBe(reason)
   })
 })

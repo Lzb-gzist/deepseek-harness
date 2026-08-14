@@ -27,6 +27,7 @@ import {
   matchesMatcher,
   mergeHookOutputs,
   runHook,
+  waitForTrackedRun,
   type HookOutput,
   type MatcherGroup,
   type MergedHookOutcome,
@@ -200,18 +201,18 @@ export function apply(ctx: Context, config: Config): void {
     return [ours, ...theirs ?? []]
   }
 
-  // SessionStart injects context when its detached hook resolves; a slow hook
-  // may miss the first request.
-  // TODO(session-start-gating): add a startup gate before promising first-turn delivery.
+  // Starting a session stays non-blocking, but the first accepted prompt joins
+  // this already-tracked result before its model request is allowed to begin.
+  const sessionStartContexts = new WeakMap<Agent, Promise<UserMessage | undefined>>()
   ctx.on('agent/session-start', ({ agent, source }) => {
-    detached.track(runPoint('SessionStart', source, sessionStartPayload(ctx, agent, source), { agent, signal: detached.signal })
-      .then((merged) => {
-        const context = contextFrom(merged)
-        if (context) agent.inject(context)
-      })
+    const run = runPoint('SessionStart', source, sessionStartPayload(ctx, agent, source), { agent, signal: detached.signal })
+      .then(contextFrom)
       .catch((error: unknown) => {
         ctx.logger.warn(`hooks-claude-code: SessionStart hook failed: ${String(error)}`)
-      }))
+        return undefined
+      })
+    sessionStartContexts.set(agent, run)
+    detached.track(run)
   })
 
   // --- UserPromptSubmit → PreStepDecision. The prompt text is the payload; no
@@ -226,11 +227,20 @@ export function apply(ctx: Context, config: Config): void {
     // Delegate so later listeners may still rewrite or reject, then prepend our
     // context only to a downstream enter decision.
     const downstream = await next()
+    if (downstream.kind !== 'enter') return downstream
+    const sessionStart = sessionStartContexts.get(agent)
+    const sessionContext = sessionStart === undefined
+      ? undefined
+      : await waitForTrackedRun(sessionStart, signal)
+    signal.throwIfAborted()
+    if (sessionStart !== undefined && sessionStartContexts.get(agent) === sessionStart) {
+      sessionStartContexts.delete(agent)
+    }
     const ours = contextFrom(merged)
-    if (!ours || downstream.kind !== 'enter') return downstream
+    if (!sessionContext && !ours) return downstream
     return {
       kind: 'enter',
-      messages: [...downstream.messages, ours],
+      messages: [...sessionContext ? [sessionContext] : [], ...downstream.messages, ...ours ? [ours] : []],
     }
   })
 

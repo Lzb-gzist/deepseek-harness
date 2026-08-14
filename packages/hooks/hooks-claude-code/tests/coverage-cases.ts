@@ -634,24 +634,20 @@ export function defineCoverageCases(group: CoverageGroup): void {
 
   })
 
-  if (group === 'edge-paths') describe('hooks-claude-code coverage — detached-listener catch handlers', () => {
-    it('a throwing SessionStart inject is contained (logged, agent still runs)', async () => {
+  if (group === 'edge-paths') describe('hooks-claude-code coverage — detached SessionStart failures', () => {
+    it('an executor failure yields no startup context and the agent still runs', async () => {
       const d = dir()
       const s = sh(d, 'start.sh', '#!/usr/bin/env bash\necho \'{"hookSpecificOutput":{"hookEventName":"SessionStart","additionalContext":"x"}}\'\n')
       const path = hooks(d, { SessionStart: [{ hooks: [{ type: 'command', command: s }] }] })
       const adapter = new MockAdapter([textResponse('ok')])
       const ctx = await harness(path, adapter)
+      ctx.shell.run = (() => Promise.reject(new Error('executor down')))
       const agent = ctx.agentLoop.create(SessionId('a1'), { provider: 'mock', model: 'mock' })
-      // Make inject throw, forcing the SessionStart .catch path.
-      const original = agent.inject.bind(agent)
-      let threw = false
-      agent.inject = (() => { threw = true; throw new Error('inject boom') })
-      await waitFor(() => threw)
-      expect(threw).toBe(true)
-      agent.inject = original
       agent.followup(createUserMessage({ content: [{ type: 'text', text: 'go' }], source: { kind: 'user' } }))
       await waitForIdle(ctx, agent)
-      expect(adapter.requests).toHaveLength(1) // loop survived the thrown inject
+      expect(adapter.requests).toHaveLength(1)
+      expect(events(agent).some(event => event.type === 'user/message'
+        && event.data.source.kind === 'plugin' && event.data.source.plugin === 'hooks-claude-code')).toBe(false)
     })
   })
 
@@ -741,20 +737,63 @@ export function defineCoverageCases(group: CoverageGroup): void {
     })
   })
 
-  if (group === 'edge-paths') describe('hooks-claude-code coverage — SessionStart timing is best-effort (no-wait)', () => {
-    it('does NOT crash or block when the prompt is sent immediately (context is best-effort, may miss the first request)', async () => {
-    // Session-start injection is detached, so an immediate prompt need not observe it. Assert only
-    // the guaranteed behavior—no crash and a completed turn—without pre-waiting away the race.
+  if (group === 'edge-paths') describe('hooks-claude-code coverage — SessionStart first-request gate', () => {
+    it('waits for a running SessionStart hook before sending the first request', async () => {
       const d = dir()
-      const s = sh(d, 'start.sh', '#!/usr/bin/env bash\necho \'{"hookSpecificOutput":{"hookEventName":"SessionStart","additionalContext":"late ctx"}}\'\n')
+      const started = join(d, 'started')
+      const release = join(d, 'release')
+      const done = join(d, 'done')
+      const script = `#!/usr/bin/env bash
+touch "${started}"
+while [ ! -e "${release}" ]; do sleep 0.01; done
+echo '{"hookSpecificOutput":{"hookEventName":"SessionStart","additionalContext":"late ctx"}}'
+touch "${done}"
+`
+      const s = sh(d, 'start.sh', script)
       const path = hooks(d, { SessionStart: [{ hooks: [{ type: 'command', command: s }] }] })
       const adapter = new MockAdapter([textResponse('ok')])
       const ctx = await harness(path, adapter)
       const agent = ctx.agentLoop.create(SessionId('a1'), { provider: 'mock', model: 'mock' })
-      // Send immediately — do NOT wait for the session-start inject.
+      await waitFor(() => existsSync(started))
       agent.followup(createUserMessage({ content: [{ type: 'text', text: 'go' }], source: { kind: 'user' } }))
+      // On the old detached-inject path the request can complete while the hook
+      // is held at this barrier. A gated bridge cannot send it until release.
+      await waitFor(() => adapter.requests.length > 0, 500).catch(() => {})
+      writeFileSync(release, '')
+      await waitFor(() => existsSync(done))
       await waitForIdle(ctx, agent)
-      expect(adapter.requests).toHaveLength(1) // the turn ran regardless of hook timing
+      const request = JSON.stringify(adapter.requests[0]!.messages)
+      expect(request).toContain('late ctx')
+      expect(request.indexOf('late ctx')).toBeLessThan(request.indexOf('go'))
     })
+
+    it('cancels only the wait and preserves SessionStart context for the next prompt', async () => {
+      const d = dir()
+      const started = join(d, 'started')
+      const release = join(d, 'release')
+      const done = join(d, 'done')
+      const script = `#!/usr/bin/env bash
+touch "${started}"
+while [ ! -e "${release}" ]; do sleep 0.01; done
+echo '{"hookSpecificOutput":{"hookEventName":"SessionStart","additionalContext":"surviving ctx"}}'
+touch "${done}"
+`
+      const path = hooks(d, { SessionStart: [{ hooks: [{ type: 'command', command: sh(d, 'start.sh', script) }] }] })
+      const adapter = new MockAdapter([textResponse('ok')])
+      const ctx = await harness(path, adapter)
+      const agent = ctx.agentLoop.create(SessionId('a1'), { provider: 'mock', model: 'mock' })
+      await waitFor(() => existsSync(started))
+      agent.followup(createUserMessage({ content: [{ type: 'text', text: 'cancel me' }], source: { kind: 'user' } }))
+      await waitFor(() => events(agent).some(event => event.type === 'turn/start'))
+      agent.cancel({ kind: 'user' })
+      await waitForIdle(ctx, agent)
+      expect(adapter.requests).toHaveLength(0)
+
+      writeFileSync(release, '')
+      await waitFor(() => existsSync(done))
+      agent.followup(createUserMessage({ content: [{ type: 'text', text: 'try again' }], source: { kind: 'user' } }))
+      await waitForIdle(ctx, agent)
+      expect(JSON.stringify(adapter.requests[0]!.messages)).toContain('surviving ctx')
+    }, 10_000)
   })
 }

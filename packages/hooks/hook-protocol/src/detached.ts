@@ -60,3 +60,45 @@ export function createDetachedRuns(): DetachedRuns {
     },
   }
 }
+
+/**
+ * Await a tracked detached run for one listener without transferring ownership
+ * of the run to that listener. Aborting `signal` rejects only this wait; the
+ * underlying run keeps settling under its {@link DetachedRuns} tracker, so a
+ * later listener may still consume its result and bridge disposal can drain it.
+ * @param run - a promise already registered with {@link DetachedRuns.track}.
+ * @param signal - the lifetime of this particular wait (for example, a turn).
+ * @returns the tracked run's value, unless this wait is aborted first.
+ */
+export async function waitForTrackedRun<T>(run: Promise<T>, signal: AbortSignal): Promise<T> {
+  if (signal.aborted) signal.throwIfAborted()
+  const outcome = await new Promise<
+    | { kind: 'value'; value: T }
+    | { kind: 'error'; error: unknown }
+    | { kind: 'aborted' }
+  >((resolve) => {
+    const onAbort = (): void => {
+      signal.removeEventListener('abort', onAbort)
+      resolve({ kind: 'aborted' })
+    }
+    signal.addEventListener('abort', onAbort, { once: true })
+    void run.then(
+      (value) => {
+        signal.removeEventListener('abort', onAbort)
+        resolve({ kind: 'value', value })
+      },
+      (error: unknown) => {
+        signal.removeEventListener('abort', onAbort)
+        resolve({ kind: 'error', error })
+      },
+    )
+  })
+  if (outcome.kind === 'value') return outcome.value
+  if (outcome.kind === 'error') {
+    throw outcome.error instanceof Error
+      ? outcome.error
+      : new Error('tracked detached run rejected', { cause: outcome.error })
+  }
+  signal.throwIfAborted()
+  throw new Error('tracked detached run abort event fired without an aborted signal')
+}

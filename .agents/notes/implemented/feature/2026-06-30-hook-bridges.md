@@ -47,9 +47,13 @@ A hook that only attaches `additionalContext` (no block/deny) is NOT a decision 
 
 Claude Code always exports `CLAUDE_PROJECT_DIR`, and common unmodified hooks reference `$CLAUDE_PROJECT_DIR` for project-relative paths. An explicit `config.projectDir` wins; when it is omitted (the default ACP wiring configures only `configPath`), the bridge defaults the env var per-run to the agent's session workspace — the same `session.header.cwd` the hook already runs in — rather than leaving it empty. So a stock project-relative hook works in the default setup.
 
+### SessionStart begins detached and joins the first accepted prompt
+
+Agent creation cannot await an emit listener, so both bridges start `SessionStart` immediately under `createDetachedRuns()` and retain its context promise per agent. Their `agent/pre-step` listener first delegates to prompt hooks and downstream policy. Only a downstream `enter` decision joins the tracked startup result and prepends its source-attributed context to the final message list, preserving the old inbox-injection order before the prompt. This guarantees delivery to the first accepted model request without allowing context-only hooks to bypass later policy listeners. A downstream reject preserves the result. Turn cancellation races only the wait through `waitForTrackedRun()`; it does not abort or consume the tracker-owned hook, so a later accepted prompt can still join it. Once an enter decision carries the result, the per-agent entry is removed.
+
 ### Containment
 
-The config is parsed ONCE at load; a read/parse failure logs and registers nothing rather than crashing boot (a typo'd path must not take the agent down). Only shell-form `type: 'command'` hooks run for CC; `http`, `mcp_tool`, `prompt`, and `agent` handlers are parsed-and-skipped. Codex runs only synchronous command handlers and skips `async: true` or non-command entries. The emit-listener paths (`session-start`, `subagent/start`) run detached, with their `inject` contained in a `.catch` that logs (a throwing inject must not break session boot or the loop).
+The config is parsed ONCE at load; a read/parse failure logs and registers nothing rather than crashing boot (a typo'd path must not take the agent down). Only shell-form `type: 'command'` hooks run for CC; `http`, `mcp_tool`, `prompt`, and `agent` handlers are parsed-and-skipped. Codex runs only synchronous command handlers and skips `async: true` or non-command entries. Emit-listener runs are tracker-owned and start detached. SessionStart errors resolve to no context after a warning, while subagent-start injection remains contained in a logged `.catch`; neither path may break session boot or the loop.
 
 ### Where hooks run, and where their config comes from
 
@@ -61,7 +65,7 @@ Hooks run in the agent's session workspace, so relative paths target the user's 
 - **Stop loop-guard** (`TODO(stop-loop-guard)`). Claude Code supplies `stop_hook_active` and overrides a hook after eight consecutive blocks; Codex supplies `stop_hook_active` but documents no equivalent cap. Both bridges always report `false`, so a Stop hook that unconditionally blocks force-continues every step — a hook author must self-limit until state tracking lands.
 - **Hook `continue:false` (hard halt).** A hook can ask to halt the whole run (CC/Codex `continue:false`); the shared merge folds it into `MergedHookOutcome.stop`/`stopReason`, but no bridge acts on it (`TODO(hook-continue-false)`) — the interception points have no "hard-halt the agent" primitive yet (a Decision blocks/steers a single point, not the run). Deferred with the loop-guard work; mid-turn requests record the halt in `hook/result`, and the hook keeps its per-point effect (decision/context) meanwhile.
 - **Config discovery.** The path is explicit in `cordis.yml` and process-level (see above); the full multi-layer CC/Codex precedence walk, per-session project-local discovery, and the trust/hash model are not reimplemented (`TODO(per-session-hook-config)`).
-- **Session-start / subagent-start context is best-effort (`TODO(session-start-gating)`).** Both hooks run detached from startup, so their context is injected when ready but may miss the first request or a short-lived child. Guaranteeing first-request delivery requires an awaited startup extension point.
+- **Subagent-start context is best-effort.** The hook remains detached from child startup and injects only when a live in-process child is still available, so a short-lived or remote child can miss it. SessionStart no longer shares this gap: its tracked result joins the first downstream-accepted prompt.
 
 ## Alternatives considered
 

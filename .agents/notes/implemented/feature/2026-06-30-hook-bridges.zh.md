@@ -47,9 +47,13 @@ CC 桥接的 `ask` 结果是一条真正的权限路径，而非终态桥接决�
 
 Claude Code 始终导出 `CLAUDE_PROJECT_DIR`，常见的未修改钩子引用 `$CLAUDE_PROJECT_DIR` 来构造项目相对路径。显式的 `config.projectDir` 优先；当它被省略时（默认 ACP 接线只配置 `configPath`），桥接将该环境变量按每次运行默认为 agent（智能体）的会话工作区——即钩子已经在其中运行的 `session.header.cwd`——而非留空。这样，一个标准的项目相对路径钩子在默认配置下即可正常工作。
 
+### SessionStart 脱离启动，并由第一个被接受的提示词等待
+
+Agent 创建无法等待 emit listener，因此两个桥接都会立即在 `createDetachedRuns()` 所有权下启动 `SessionStart`，并按 agent 保留其上下文 promise。它们的 `agent/pre-step` listener 会先委托给提示词 hook 与下游策略。只有下游 `enter` 决策才等待已跟踪的启动结果，并将带来源的上下文前置到最终消息列表，从而保留旧 inbox 注入中位于提示词之前的顺序。这样既保证第一个被接受的模型请求收到上下文，也不会让仅上下文 hook 绕过后续策略 listener。下游 reject 会保留结果。轮次取消通过 `waitForTrackedRun()` 只竞争本次等待，不会中止或消费 tracker 拥有的 hook，因此后续被接受的提示词仍可等待它。结果一旦随 enter 决策携带，按 agent 的条目就会移除。
+
 ### 隔离
 
-配置在加载时一次性解析；读取/解析失败时记录日志并不注册任何内容，而非导致启动崩溃（一个拼错的路径不应拖垮 agent）。CC 桥接只运行 shell 形式的 `type: 'command'` 钩子；`http`、`mcp_tool`、`prompt` 和 `agent` 处理器被解析后跳过。Codex 桥接只运行同步命令处理器，跳过 `async: true` 或非命令条目。emit 监听路径（`session-start`、`subagent/start`）以 detached 方式运行，其 `inject` 包裹在 `.catch` 中记录日志（抛异常的 inject 不得中断会话启动或循环）。
+配置在加载时一次性解析；读取/解析失败时记录日志并不注册任何内容，而非导致启动崩溃（一个拼错的路径不应拖垮 agent）。CC 桥接只运行 shell 形式的 `type: 'command'` 钩子；`http`、`mcp_tool`、`prompt` 和 `agent` 处理器被解析后跳过。Codex 桥接只运行同步命令处理器，跳过 `async: true` 或非命令条目。Emit listener 的运行由 tracker 拥有并以 detached 方式启动。SessionStart 错误会在警告后解析为无上下文；subagent-start 注入仍由记录日志的 `.catch` 隔离。两条路径都不得中断会话启动或循环。
 
 ### 钩子在哪里运行，配置从哪里来
 
@@ -61,7 +65,7 @@ Claude Code 始终导出 `CLAUDE_PROJECT_DIR`，常见的未修改钩子引用 `
 - **Stop 循环防护**（`TODO(stop-loop-guard)`）。Claude Code 提供 `stop_hook_active` 并在连续八次阻塞后覆盖钩子；Codex 提供 `stop_hook_active` 但未记录等效上限。两个桥接始终报告 `false`，因此一个无条件阻塞的 Stop 钩子会在每一步强制继续——在状态追踪落地之前，钩子作者必须自行限制。
 - **钩子 `continue:false`（硬停止）。** 钩子可以请求终止整个运行（CC/Codex `continue:false`）；共享合并将其折叠为 `MergedHookOutcome.stop`/`stopReason`，但没有桥接对其采取行动（`TODO(hook-continue-false)`）——拦截点尚无「硬停止 agent」原语（Decision 阻塞/引导的是单个点，而非整个运行）。与循环防护工作一同推迟；轮中请求会将停止请求记录在 `hook/result` 中，钩子在此期间保留其逐点效果（决策/上下文）。
 - **配置发现。** 路径在 `cordis.yml` 中显式指定且为进程级（见上文）；完整的多层 CC/Codex 优先级遍历、按会话的项目本地发现以及信任/hash 模型未被重新实现（`TODO(per-session-hook-config)`）。
-- **Session-start / subagent-start 上下文为尽力而为（`TODO(session-start-gating)`）。** 两个钩子以 detached 方式运行，不阻塞启动流程，因此其上下文在就绪时注入，但可能错过首个请求或短命的 subagent。要保证首请求送达，需要一个 awaited 的启动扩展点。
+- **Subagent-start 上下文为尽力而为。** 该 hook 仍脱离 child 启动运行，只能在同进程 child 仍存活时注入，因此短命或远程 child 可能错过它。SessionStart 已不再有此缺口：其已跟踪结果会由下游接受的第一个提示词等待。
 
 ## 曾考虑的替代方案
 

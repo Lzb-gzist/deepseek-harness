@@ -205,16 +205,53 @@ export function defineCoverageCases(groups: CoverageGroup | readonly CoverageGro
       expect(events(agent).some(e => e.type === 'user/message' && e.data.source.kind !== 'user' && e.data.content.some(b => b.type === 'text' && b.text.includes('bridge-note')))).toBe(true)
     }, 10_000) // The real hook subprocess needs startup and teardown headroom under full-suite contention.
 
-    it('SessionStart additionalContext is injected for the first request', async () => {
+    it('waits for a running SessionStart hook before sending the first request', async () => {
       const d = dir()
-      hooks(d, { SessionStart: [{ hooks: [{ type: 'command', command: sh(d, 's.sh', '#!/usr/bin/env bash\necho \'{"hookSpecificOutput":{"hookEventName":"SessionStart","additionalContext":"start-ctx"}}\'\n') }] }] })
+      const started = join(d, 'started')
+      const release = join(d, 'release')
+      const done = join(d, 'done')
+      const script = `#!/usr/bin/env bash
+touch "${started}"
+while [ ! -e "${release}" ]; do sleep 0.01; done
+echo '{"hookSpecificOutput":{"hookEventName":"SessionStart","additionalContext":"start-ctx"}}'
+touch "${done}"
+`
+      hooks(d, { SessionStart: [{ hooks: [{ type: 'command', command: sh(d, 's.sh', script) }] }] })
       const adapter = new MockAdapter([textResponse('ok')])
       const ctx = await harness(join(d, 'hooks.json'), adapter)
       const agent = ctx.agentLoop.create(SessionId('a1'), { provider: 'mock', model: 'mock' })
-      await waitFor(() => agent.inbox.nextStep.some(message =>
-        message.content.some(block => block.type === 'text' && block.text.includes('start-ctx'))))
-      agent.followup(createUserMessage({ content: [{ type: 'text', text: 'go' }], source: { kind: 'user' } })); await waitForIdle(ctx, agent)
-      expect(JSON.stringify(adapter.requests[0]!.messages)).toContain('start-ctx')
+      await waitFor(() => existsSync(started))
+      agent.followup(createUserMessage({ content: [{ type: 'text', text: 'go' }], source: { kind: 'user' } }))
+      // On the old detached-inject path the request can complete while the hook
+      // is held at this barrier. A gated bridge cannot send it until release.
+      await waitFor(() => adapter.requests.length > 0, 500).catch(() => {})
+      writeFileSync(release, '')
+      await waitFor(() => existsSync(done))
+      await waitForIdle(ctx, agent)
+      const request = JSON.stringify(adapter.requests[0]!.messages)
+      expect(request).toContain('start-ctx')
+      expect(request.indexOf('start-ctx')).toBeLessThan(request.indexOf('go'))
+    })
+
+    it('keeps SessionStart context when a downstream policy rejects the first prompt', async () => {
+      const d = dir()
+      hooks(d, { SessionStart: [{ hooks: [{ type: 'command', command: sh(d, 's.sh', '#!/usr/bin/env bash\necho "startup policy"\n') }] }] })
+      const adapter = new MockAdapter([textResponse('ok')])
+      const ctx = await harness(join(d, 'hooks.json'), adapter)
+      let rejectNext = true
+      ctx.on('agent/pre-step', async (_payload, next) => {
+        if (!rejectNext) return next()
+        rejectNext = false
+        return { kind: 'reject' as const }
+      })
+      const agent = ctx.agentLoop.create(SessionId('a1'), { provider: 'mock', model: 'mock' })
+      agent.followup(createUserMessage({ content: [{ type: 'text', text: 'rejected' }], source: { kind: 'user' } }))
+      await waitForIdle(ctx, agent)
+      expect(adapter.requests).toHaveLength(0)
+
+      agent.followup(createUserMessage({ content: [{ type: 'text', text: 'accepted' }], source: { kind: 'user' } }))
+      await waitForIdle(ctx, agent)
+      expect(JSON.stringify(adapter.requests[0]!.messages)).toContain('startup policy')
     })
 
     it('PostToolUse block (exit 2) → isError feedback; default reason', async () => {
@@ -354,16 +391,18 @@ export function defineCoverageCases(groups: CoverageGroup | readonly CoverageGro
       expect(events(agent).some(e => e.type === 'user/message' && e.data.source.kind !== 'user')).toBe(false)
     })
 
-    it('a throwing SessionStart inject is contained (logged)', async () => {
+    it('a SessionStart executor failure yields no startup context and the agent still runs', async () => {
       const d = dir()
       hooks(d, { SessionStart: [{ hooks: [{ type: 'command', command: sh(d, 's.sh', '#!/usr/bin/env bash\necho \'{"hookSpecificOutput":{"hookEventName":"SessionStart","additionalContext":"x"}}\'\n') }] }] })
       const adapter = new MockAdapter([textResponse('ok')])
       const ctx = await harness(join(d, 'hooks.json'), adapter)
-      const warn = vi.fn(); ctx.logger.warn = warn as never
+      ctx.shell.run = (() => Promise.reject(new Error('executor down')))
       const agent = ctx.agentLoop.create(SessionId('a1'), { provider: 'mock', model: 'mock' })
-      agent.inject = (() => { throw new Error('inject boom') })
-      await waitFor(() => warn.mock.calls.some(c => String(c[0]).includes('SessionStart hook failed')))
-      expect(warn).toHaveBeenCalledWith(expect.stringContaining('SessionStart hook failed'))
+      agent.followup(createUserMessage({ content: [{ type: 'text', text: 'go' }], source: { kind: 'user' } }))
+      await waitForIdle(ctx, agent)
+      expect(adapter.requests).toHaveLength(1)
+      expect(events(agent).some(event => event.type === 'user/message'
+        && event.data.source.kind === 'plugin' && event.data.source.plugin === 'hooks-codex')).toBe(false)
     })
   })
 
@@ -545,14 +584,12 @@ export function defineCoverageCases(groups: CoverageGroup | readonly CoverageGro
       expect(JSON.stringify(adapter.requests[0]!.messages)).not.toContain('stale')
     })
 
-    it('a clean SessionStart hook that prints PLAIN stdout injects it (not JSON)', async () => {
+    it('a clean SessionStart hook adds PLAIN stdout to the first request (not JSON)', async () => {
       const d = dir()
       hooks(d, { SessionStart: [{ hooks: [{ type: 'command', command: sh(d, 'ss.sh', '#!/usr/bin/env bash\necho "session preamble"\nexit 0\n') }] }] })
       const adapter = new MockAdapter([textResponse('ok')])
       const ctx = await harness(join(d, 'hooks.json'), adapter)
       const agent = ctx.agentLoop.create(SessionId('a1'), { provider: 'mock', model: 'mock' })
-      await waitFor(() => agent.inbox.nextStep.some(message =>
-        message.content.some(block => block.type === 'text' && block.text.includes('session preamble'))))
       agent.followup(createUserMessage({ content: [{ type: 'text', text: 'go' }], source: { kind: 'user' } })); await waitForIdle(ctx, agent)
       expect(JSON.stringify(adapter.requests[0]!.messages)).toContain('session preamble')
     })

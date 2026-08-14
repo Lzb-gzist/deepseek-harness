@@ -250,7 +250,7 @@ describe('hooks-claude-code bridge — PostToolUse', () => {
 })
 
 describe('hooks-claude-code bridge — SessionStart', () => {
-  it('a SessionStart hook injects additionalContext the first request sees', async () => {
+  it('a SessionStart hook adds additionalContext the first request sees', async () => {
     const dir = mkdtempSync(join(tmpdir(), 'dsh-hooks-claude-'))
     dirs.push(dir)
     const s = join(dir, 'start.sh')
@@ -262,11 +262,6 @@ describe('hooks-claude-code bridge — SessionStart', () => {
     const adapter = new MockAdapter([textResponse('ok')])
     const ctx = await harness(dir, adapter)
     const agent = ctx.agentLoop.create(SessionId('a1'), { provider: 'mock', model: 'mock' })
-    // session-start fires async (detached .then → agent.inject); injection now
-    // enters the next-step inbox directly and becomes a user/message only after
-    // step entry, so synchronize on the pending inbox item before sending.
-    await waitFor(() => agent.inbox.nextStep.some(message =>
-      message.content.some(block => block.type === 'text' && block.text.includes('project uses tabs'))))
     agent.followup(createUserMessage({ content: [{ type: 'text', text: 'go' }], source: { kind: 'user' } }))
     await waitForIdle(ctx, agent)
 
