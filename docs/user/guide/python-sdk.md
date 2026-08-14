@@ -80,6 +80,17 @@ print(result.final_response)
 
 `DeepSeekHarness` starts the bundled runtime lazily and reuses it until the context manager exits. Reusing the same harness and session id preserves the session-owned Bash process, including its working directory, exported variables, and shell functions. Use a fresh session id for an independent task; reuse an id only when the next call should continue the same durable conversation.
 
+## Bound runtime output
+
+Runtime stdout uses newline-delimited JSON-RPC. The Python SDK limits one incoming frame to 160 MiB of UTF-8 data by default, discards an oversized frame through its newline, and resumes with the next frame. This prevents a broken runtime from growing the client process indefinitely with an unterminated line. Set `max_message_bytes` to a positive integer only when your deployment needs a different ceiling:
+
+```python
+with DeepSeekHarness(max_message_bytes=32 * 1024 * 1024) as harness:
+    result = harness.run("Inspect the repository.")
+```
+
+Lower values reduce the maximum retained input prefix but can reject legitimate large responses or notifications. The limit excludes the newline itself and counts all other wire bytes, including whitespace.
+
 ## Understand the example composition
 
 | Property | Value |

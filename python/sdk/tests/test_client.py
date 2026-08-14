@@ -1,15 +1,25 @@
 from __future__ import annotations
 
-import json
 import inspect
+import io
+import json
 import sys
 import threading
 import time
 from pathlib import Path
+from typing import cast
 
 import pytest
 
-from deepseek_harness import DeepSeekHarness, HarnessClient, HarnessConfig, Notification, SdkProtocolError
+import deepseek_harness.client as client_module
+from deepseek_harness import (
+    DEFAULT_MAX_MESSAGE_BYTES,
+    DeepSeekHarness,
+    HarnessClient,
+    HarnessConfig,
+    Notification,
+    SdkProtocolError,
+)
 
 
 def test_high_level_sdk_runs_turn_and_collects_final_response(tmp_path: Path) -> None:
@@ -715,6 +725,75 @@ for line in sys.stdin:
     ) as client:
         init = client.initialize(provider="deepseek-official", cwd="/workspace", model="dsagent")
         assert init.serverInfo.name == "fake-dsh"
+
+
+def test_client_discards_oversized_stdout_frame_and_resumes(tmp_path: Path) -> None:
+    script = tmp_path / "fake_bridge.py"
+    script.write_text(
+        """
+import json
+import sys
+
+for line in sys.stdin:
+    msg = json.loads(line)
+    if msg.get("method") == "initialize":
+        oversized = json.dumps({"jsonrpc": "2.0", "id": msg["id"], "result": {"serverInfo": {"name": "x" * 512}}})
+        sys.stdout.write(oversized[:80])
+        sys.stdout.flush()
+        sys.stdout.write(oversized[80:] + "\\n")
+        sys.stdout.flush()
+        print(json.dumps({"jsonrpc": "2.0", "id": msg["id"], "result": {"serverInfo": {"name": "fake-dsh"}}}), flush=True)
+    elif msg.get("method") == "shutdown":
+        print(json.dumps({"jsonrpc": "2.0", "id": msg["id"], "result": {}}), flush=True)
+        break
+""".strip()
+    )
+
+    with HarnessClient(
+        HarnessConfig(
+            launch_args_override=(sys.executable, str(script)),
+            max_message_bytes=160,
+        )
+    ) as client:
+        init = client.initialize(provider="deepseek-official", cwd="/workspace", model="dsagent")
+        assert init.serverInfo.name == "fake-dsh"
+
+
+def test_bounded_stdout_framing_counts_utf8_bytes_and_keeps_valid_neighbors() -> None:
+    chunks = iter([
+        b"one\n\xc3",
+        b"\xa9\xc3",
+        b"\xa9\n\xc3\xa9",
+        b"\xc3\xa9x\nla",
+        b"st\n",
+    ])
+
+    class ChunkedReader:
+        def read1(self, _size: int) -> bytes:
+            return next(chunks, b"")
+
+    stream = cast(io.BufferedReader, ChunkedReader())
+
+    assert list(client_module._iter_bounded_lines(stream, 4)) == [
+        bytearray(b"one"),
+        bytearray("éé".encode()),
+        bytearray(b"last"),
+    ]
+
+
+@pytest.mark.parametrize("max_message_bytes", [0, -1, True, 1.5, "160"])
+def test_client_rejects_invalid_message_byte_limit(max_message_bytes: object) -> None:
+    config = HarnessConfig()
+    config.max_message_bytes = max_message_bytes  # type: ignore[assignment]
+    with pytest.raises(ValueError, match="max_message_bytes must be a positive integer"):
+        HarnessClient(config)
+
+
+def test_high_level_sdk_propagates_message_byte_limit() -> None:
+    harness = DeepSeekHarness(max_message_bytes=1234)
+    assert harness.config.max_message_bytes == 1234
+    assert harness.client.config.max_message_bytes == 1234
+    assert HarnessConfig().max_message_bytes == DEFAULT_MAX_MESSAGE_BYTES
 
 
 def test_client_request_times_out_when_bridge_does_not_respond(tmp_path: Path) -> None:

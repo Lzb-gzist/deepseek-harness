@@ -5,7 +5,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Callable
 
-from .client import HarnessClient, HarnessConfig
+from .client import DEFAULT_MAX_MESSAGE_BYTES, HarnessClient, HarnessConfig
 from .errors import SdkProtocolError
 from .models import JsonObject, Notification
 
@@ -31,6 +31,7 @@ class DeepSeekHarnessConfig:
     launch_args_override: tuple[str, ...] | None = None
     request_timeout_seconds: float | None = None
     shutdown_timeout_seconds: float | None = 1.0
+    max_message_bytes: int = DEFAULT_MAX_MESSAGE_BYTES
     base_url: str | None = None
     api_key: str | None = None
 
@@ -79,6 +80,7 @@ class DeepSeekHarness:
                 env=env,
                 request_timeout_seconds=self.config.request_timeout_seconds,
                 shutdown_timeout_seconds=self.config.shutdown_timeout_seconds,
+                max_message_bytes=self.config.max_message_bytes,
             )
         )
         self._initialized = False

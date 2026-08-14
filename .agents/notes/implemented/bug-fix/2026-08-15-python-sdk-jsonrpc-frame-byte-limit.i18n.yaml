@@ -1,0 +1,6 @@
+# Bilingual-pair consistency record (docs/i18n/README.md): the git blob hash of each
+# side as of the last confirmed-consistent state. Both languages carry equal authority;
+# after editing either side, bring the other along and re-record with:
+#   pnpm run verify-translation-pairing --write .agents/notes/implemented/bug-fix/2026-08-15-python-sdk-jsonrpc-frame-byte-limit.md
+2026-08-15-python-sdk-jsonrpc-frame-byte-limit.md: 708cf909f535704cb8d0ba9be2c9e54ff10ad803
+2026-08-15-python-sdk-jsonrpc-frame-byte-limit.zh.md: 91b7db315332945f0b92fa256b3732809af1d799

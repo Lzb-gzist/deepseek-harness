@@ -9,8 +9,9 @@ import time
 import uuid
 from collections import deque
 from dataclasses import dataclass
+from io import BufferedReader, TextIOWrapper
 from pathlib import Path
-from typing import Callable, TypeAlias, TypeVar
+from typing import Callable, Iterator, TypeAlias, TypeVar, cast
 
 from pydantic import BaseModel
 
@@ -19,6 +20,9 @@ from .models import IncomingRequest, InitializeResponse, JsonObject, JsonValue, 
 
 ModelT = TypeVar("ModelT", bound=BaseModel)
 NotificationFilter: TypeAlias = Callable[[Notification], bool]
+
+DEFAULT_MAX_MESSAGE_BYTES = 160 * 1024 * 1024
+_STDOUT_READ_CHUNK_BYTES = 64 * 1024
 
 
 @dataclass(slots=True)
@@ -32,6 +36,7 @@ class HarnessConfig:
     env: dict[str, str] | None = None
     request_timeout_seconds: float | None = None
     shutdown_timeout_seconds: float | None = 1.0
+    max_message_bytes: int = DEFAULT_MAX_MESSAGE_BYTES
 
 
 class HarnessClient:
@@ -39,6 +44,7 @@ class HarnessClient:
 
     def __init__(self, config: HarnessConfig | None = None) -> None:
         self.config = config or HarnessConfig()
+        self._max_message_bytes = _validate_max_message_bytes(self.config.max_message_bytes)
         self._proc: subprocess.Popen[str] | None = None
         self._lock = threading.Lock()
         self._write_lock = threading.Lock()
@@ -320,7 +326,9 @@ class HarnessClient:
         if proc is None or proc.stdout is None:
             return
         try:
-            for line in proc.stdout:
+            stdout = cast(TextIOWrapper, proc.stdout)
+            stream = cast(BufferedReader, stdout.buffer)
+            for line in _iter_bounded_lines(stream, self._max_message_bytes):
                 if not line.strip():
                     continue
                 try:
@@ -551,6 +559,43 @@ class _SessionPromptResponse(BaseModel):
 
 class _ShutdownResponse(BaseModel):
     pass
+
+
+def _iter_bounded_lines(
+    stream: BufferedReader,
+    max_message_bytes: int,
+) -> Iterator[bytearray]:
+    """Yield newline-delimited byte frames while releasing oversized prefixes."""
+
+    buffer = bytearray()
+    discarding_oversized_frame = False
+    while chunk := stream.read1(_STDOUT_READ_CHUNK_BYTES):
+        offset = 0
+        while offset < len(chunk):
+            newline = chunk.find(b"\n", offset)
+            end = len(chunk) if newline < 0 else newline
+            if not discarding_oversized_frame:
+                segment = chunk[offset:end]
+                if len(buffer) + len(segment) > max_message_bytes:
+                    buffer = bytearray()
+                    discarding_oversized_frame = newline < 0
+                else:
+                    buffer.extend(segment)
+                    if newline >= 0:
+                        line = buffer
+                        buffer = bytearray()
+                        yield line
+            elif newline >= 0:
+                discarding_oversized_frame = False
+            if newline < 0:
+                break
+            offset = newline + 1
+
+
+def _validate_max_message_bytes(value: object) -> int:
+    if isinstance(value, bool) or not isinstance(value, int) or value < 1:
+        raise ValueError("max_message_bytes must be a positive integer")
+    return value
 
 
 def _int_or_none(value: object) -> int | None:

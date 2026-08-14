@@ -80,6 +80,17 @@ print(result.final_response)
 
 `DeepSeekHarness` 会延迟启动内置运行时，并持续复用，直至退出上下文管理器。复用同一个 harness 与 session id 会保留该会话拥有的 Bash 进程，包括其工作目录、已导出的变量与 shell 函数。独立任务应使用新的 session id；只有下一次调用需要延续同一段持久化对话时，才复用原有 id。
 
+## 限制运行时输出
+
+运行时 stdout 使用换行分隔 JSON-RPC。Python SDK 默认把单条入站帧限制为 160 MiB UTF-8 数据；遇到超限帧时丢弃至其换行符，然后从下一帧恢复。这可以防止异常运行时通过一条未终止的行让客户端进程无限增长。只有部署确实需要不同上限时，才把 `max_message_bytes` 设为正整数：
+
+```python
+with DeepSeekHarness(max_message_bytes=32 * 1024 * 1024) as harness:
+    result = harness.run("Inspect the repository.")
+```
+
+较低的值会减少最多保留的输入前缀，但也可能拒绝合法的大型响应或通知。该限制不计换行符本身，但会计算包括空白在内的其他所有线上字节。
+
 ## 了解示例组合
 
 | 属性 | 值 |
