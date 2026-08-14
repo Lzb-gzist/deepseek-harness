@@ -2258,6 +2258,48 @@ describe('workspace context request injection', () => {
     }
   })
 
+  it('freezes one live agent project root but rediscovers it for a recreated agent', async () => {
+    const sandbox = await tempRepo()
+    const home = await tempRepo()
+    const outer = join(sandbox, 'outer')
+    const project = join(outer, 'project')
+    try {
+      const ctx = new Context()
+      await ctx.plugin(RecordingFileSystem)
+      const fs = ctx.fs as RecordingFileSystem
+      fs.entries.set(join(outer, '.git'), { type: 'directory' })
+      fs.entries.set(join(outer, 'AGENTS.md'), { type: 'file', content: 'outer project rule' })
+      fs.entries.set(join(project, '.git'), { type: 'directory' })
+      fs.entries.set(join(project, 'AGENTS.md'), { type: 'file', content: 'inner project rule' })
+      await ctx.plugin(workspaceContext, { dshHome: home, maxBytes: 65536 })
+      const agent = stubAgent(project)
+
+      await composeBaselinePrefix(ctx, agent)
+      expect(derivedText(agent)).toContain('inner project rule')
+      expect(derivedText(agent)).not.toContain('outer project rule')
+
+      fs.entries.delete(join(project, '.git'))
+      fs.entries.set(join(project, 'AGENTS.md'), { type: 'file', content: 'updated inner project rule' })
+      const update = await syncedWorkspaceContext(ctx, agent)
+
+      expect(blocksText(update.content)).toContain('updated inner project rule')
+      expect(blocksText(update.content)).not.toContain('outer project rule')
+      expect(update.source).toMatchObject({
+        kind: 'agent-instructions',
+        changes: [{ action: 'replace', scope: sk('.', 'AGENTS.md'), path: 'AGENTS.md' }],
+      })
+
+      const resumed = stubAgent(project, [...agent.session.events])
+      const resumedPrefix = await composeBaselinePrefix(ctx, resumed)
+      const resumedText = resumedPrefix.map(message => blocksText(message.content)).join('\n')
+      expect(resumedText).toContain('outer project rule')
+      expect(resumedText).toContain('updated inner project rule')
+    } finally {
+      await rm(sandbox, { recursive: true, force: true })
+      await rm(home, { recursive: true, force: true })
+    }
+  })
+
   it('keeps different session cwd instruction files isolated in one context', async () => {
     const repoA = await tempRepo()
     const repoB = await tempRepo()
@@ -3125,6 +3167,7 @@ describe('dynamic nested workspace context injection', () => {
             })],
             touchedPaths: [],
             includeBaselineScopes: false,
+            projectRoot: root,
             signal: testToolSignal,
           }
 
@@ -3174,6 +3217,7 @@ describe('dynamic nested workspace context injection', () => {
         scopeMessages: [],
         touchedPaths: [],
         includeBaselineScopes: false,
+        projectRoot: root,
         signal: testToolSignal,
       }
 
@@ -3217,6 +3261,7 @@ describe('dynamic nested workspace context injection', () => {
         scopeMessages: [],
         touchedPaths: [],
         includeBaselineScopes: false,
+        projectRoot: root,
         signal: testToolSignal,
       })
 
@@ -3249,6 +3294,7 @@ describe('dynamic nested workspace context injection', () => {
         scopeMessages: [],
         touchedPaths: [],
         includeBaselineScopes: true,
+        projectRoot: root,
         signal: testToolSignal,
       })
 

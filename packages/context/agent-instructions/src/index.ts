@@ -84,6 +84,10 @@ export function apply(ctx: Context, config: Config): void {
     identity: string
     excludedScopes: ReadonlySet<string>
   }>()
+  // Scope keys are relative to this root. Freeze it for one live Agent so a
+  // marker edit cannot reinterpret already-visible scopes against another tree.
+  // A resumed/recreated Agent gets a fresh discovery and baseline identity check.
+  const liveProjectRoots = new WeakMap<Agent, string>()
   const projectionLifecycle = new AbortController()
   type ProjectionTouch = { agent: Agent; path: string }
   const executionTouches = new Map<ToolExecutionToken, ProjectionTouch[]>()
@@ -122,7 +126,11 @@ export function apply(ctx: Context, config: Config): void {
     const authorityMessages = [...claimed]
     /* v8 ignore next -- normal agents carry an absolute session cwd. */
     const cwd = agent.session.header.cwd ?? process.cwd()
-    const projectRoot = await findProjectRoot(cwd, resolved.projectRootMarkers, fileSystem, signal)
+    let projectRoot = liveProjectRoots.get(agent)
+    if (projectRoot === undefined) {
+      projectRoot = await findProjectRoot(cwd, resolved.projectRootMarkers, fileSystem, signal)
+      liveProjectRoots.set(agent, projectRoot)
+    }
     const identity = workspaceBaselineIdentity(resolved, cwd, projectRoot)
     const visibleBaseline = visibleBaselineSource(agent, authorityMessages)
     const baselinePresent = visibleBaseline !== undefined

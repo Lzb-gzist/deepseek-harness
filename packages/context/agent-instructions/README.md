@@ -71,6 +71,8 @@ export interface Config {
 
 The user-global file is always `$DSH_HOME/AGENTS.md` with no local overlay; both candidate lists only control project scopes. `$DSH_HOME` defaults to `~/.dsh`, and configured `~`, `~/...`, and Windows-style `~\...` prefixes are expanded against the operating-system home directory. A non-positive or non-finite render budget disables both baseline and dynamic loading; configured `maxSourceBytes` must be a positive integer.
 
+The selected project root is frozen for the lifetime of one live `Agent`, because every durable scope key is relative to that root. Adding or removing a root marker during that lifetime does not reinterpret existing scopes against another directory tree. A recreated or resumed `Agent` discovers the root again; when it differs, the baseline identity check appends one complete replacement baseline.
+
 ## Budgeting And Bounded Reads
 
 Rendering preserves the most specific instruction files first. It drops whole broader files before truncating the most-specific file and emits a visible `Workspace instruction budget ...` notice naming omitted and truncated paths. The rendered bytes never exceed `maxBytes`.
