@@ -56,6 +56,7 @@ export class HarnessSdkJsonRpcServer {
   private model = 'deepseek-official'
   private maxTokens: number | undefined
   private llmFiber: { dispose(): Promise<void> } | undefined
+  private initialized = false
   private readonly sessions = new Map<string, SessionRecord>()
   private readonly sessionCreations = new Map<string, Promise<SessionRecord>>()
   private readonly disposers: (() => void)[] = []
@@ -121,6 +122,7 @@ export class HarnessSdkJsonRpcServer {
       if (this.provider !== 'deepseek-official') throw new Error(`no adapter registered for provider "${this.provider}"`)
       this.llmFiber = await this.ctx.plugin(LlmDeepSeek, {})
     }
+    this.initialized = true
     return { serverInfo: { name: 'deepseek-harness-sdk-runtime', version: '0.0.1' } }
   }
 
@@ -192,6 +194,7 @@ export class HarnessSdkJsonRpcServer {
       case 'initialize':
         return this.initialize(params as unknown as InitializeParams)
       case 'session/prompt':
+        if (!this.initialized) throw new Error('initialize must complete before session/prompt')
         return this.prompt(params as unknown as SessionPromptParams)
       case 'shutdown':
         return this.shutdown()

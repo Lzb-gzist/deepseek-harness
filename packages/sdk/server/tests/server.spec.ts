@@ -109,6 +109,31 @@ async function settleSubagent(
 }
 
 describe('HarnessSdkJsonRpcServer', () => {
+  it('rejects a wire prompt before initialize without creating a session', async () => {
+    const agent = ({
+      id: SessionId('pre-init'),
+      followup: vi.fn<Agent['followup']>(),
+    } satisfies Pick<Agent, 'id' | 'followup'>) as unknown as Agent
+    const handle = { agent, dispose: vi.fn(() => Promise.resolve()) }
+    const create = vi.fn(() => Promise.resolve(handle))
+    const ctx = {
+      on: vi.fn(() => () => undefined),
+      agents: { create, get: () => agent },
+      get: () => undefined,
+    } as unknown as Context
+    const server = new HarnessSdkJsonRpcServer(ctx, new FakeTransport())
+
+    try {
+      await expect(server.handleRequest('session/prompt', {
+        sessionId: 'pre-init',
+        contentBlocks: [{ type: 'text', text: 'must not run' }],
+      })).rejects.toThrow('initialize must complete before session/prompt')
+      expect(create).not.toHaveBeenCalled()
+    } finally {
+      await server.shutdown()
+    }
+  })
+
   it('creates a harness agent and calls the configured OpenAI-compatible endpoint', { timeout: 15_000 }, async () => {
     const storageDir = await mkdtemp(join(tmpdir(), 'dsh-jsonrpc-'))
     const llmServer = await mockCompletionServer()

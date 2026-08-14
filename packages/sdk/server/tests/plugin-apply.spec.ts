@@ -170,6 +170,29 @@ describe('dsh-sdk-jsonrpc-server plugin apply', () => {
     }
   })
 
+  it('rejects session/prompt over stdio until initialize completes', async () => {
+    const storageDir = await mkdtemp(join(tmpdir(), 'dsh-jsonrpc-apply-pre-init-'))
+    const harness = await mountPlugin(storageDir)
+    try {
+      harness.send({
+        jsonrpc: '2.0',
+        id: 'pre-init-prompt',
+        method: 'session/prompt',
+        params: { sessionId: 'early', contentBlocks: [{ type: 'text', text: 'must not run' }] },
+      })
+
+      const response = await harness.waitForFrame(frame => frame.id === 'pre-init-prompt', 'pre-initialize prompt rejection')
+      expect(response.error).toMatchObject({
+        code: -32603,
+        message: 'initialize must complete before session/prompt',
+      })
+      expect(harness.frames().some(frame => frame.method === 'session.event')).toBe(false)
+    } finally {
+      await harness.dispose()
+      await rm(storageDir, { recursive: true, force: true })
+    }
+  })
+
   it('drives a session/prompt turn end-to-end and forwards session notifications as output frames', async () => {
     const storageDir = await mkdtemp(join(tmpdir(), 'dsh-jsonrpc-apply-prompt-'))
     const llmServer = await mockCompletionServer()
