@@ -86,6 +86,12 @@ describe('settingsNamespace', () => {
 })
 
 describe('registration', () => {
+  it('treats a namespace matching an inherited property as absent until stored', async () => {
+    const { ctx } = await boot()
+    const scope = ctx.settings.register(settingsNamespace('constructor'), ThemeSchema)
+    expect(scope.get()).toEqual({ theme: 'dark', fontSize: 14 })
+  })
+
   it('resolves schema defaults, then composition base, then the user layer', async () => {
     const { ctx } = await boot({ doc: { 'ui-theme': { theme: 'light' } } })
     const scope = ctx.settings.register(settingsNamespace('ui-theme'), ThemeSchema, {
@@ -316,6 +322,12 @@ describe('deepEqualJson', () => {
     [{ a: null }, { a: {} }, false],
   ])('compares %j vs %j as %s', (a, b, equal) => {
     expect(deepEqualJson(a, b)).toBe(equal)
+  })
+
+  it('compares special JSON property names as own data instead of inherited properties', () => {
+    const special = JSON.parse('{"__proto__":{}}') as Record<string, unknown>
+    expect(deepEqualJson(special, { unrelated: 1 })).toBe(false)
+    expect(deepEqualJson(special, JSON.parse('{"__proto__":{}}'))).toBe(true)
   })
 })
 
@@ -652,6 +664,21 @@ describe('third review regressions', () => {
     expect(scope.get()).toEqual({ value: { left: { leaf: 1 }, right: { leaf: 1 } } })
   })
 
+  it('preserves special JSON property names through clone and layered update', async () => {
+    const { ctx, provider } = await boot({ doc: { 'ui-theme': { value: { existing: true } } } })
+    const scope = ctx.settings.register(settingsNamespace('ui-theme'), z.object({ value: z.any() }))
+    const patch = JSON.parse('{"value":{"__proto__":{"marker":"kept"}}}') as Record<string, unknown>
+
+    await scope.update(patch)
+
+    const section = provider.persisted[0]!.section as { value: Record<string, unknown> }
+    const expected = JSON.parse('{"existing":true,"__proto__":{"marker":"kept"}}') as Record<string, unknown>
+    expect(section.value).toEqual(expected)
+    expect(Object.hasOwn(section.value, '__proto__')).toBe(true)
+    expect(Object.getPrototypeOf(section.value)).toBe(Object.prototype)
+    expect(scope.get()).toEqual({ value: expected })
+  })
+
   it('contains an async settings/updated listener rejection and keeps other listeners running', async () => {
     const { ctx, provider } = await boot()
     // An async listener violates the event's synchronous signature, but an
@@ -872,6 +899,15 @@ describe('mutate (path-addressed writes)', () => {
     expect(ctx.settings.describe().find(d => d.ns === NESTED)!.user).toEqual({ retry: { attempts: 5 } })
     await ctx.settings.mutate(NESTED, [{ op: 'unset', path: ['missing', 'deep'] }])
     expect(ctx.settings.describe().find(d => d.ns === NESTED)!.user).toEqual({ retry: { attempts: 5 } })
+  })
+
+  it('leaves an inherited-looking nested path absent when it is unset', async () => {
+    const ctx = new Context()
+    await ctx.plugin(BareProvider, { doc: { workspace: { value: { existing: true } } } })
+    ctx.settings.register(NESTED, z.object({ value: z.any() }))
+    await ctx.settings.mutate(NESTED, [{ op: 'unset', path: ['value', '__proto__', 'missing'] }])
+    expect(ctx.settings.describe().find(d => d.ns === NESTED)!.user)
+      .toEqual({ value: { existing: true } })
   })
 
   it('edits one leaf of an existing nested object without replacing its siblings', async () => {

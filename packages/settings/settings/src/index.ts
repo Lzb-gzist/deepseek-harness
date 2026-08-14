@@ -8,6 +8,7 @@
 
 import { Context, Service } from '@deepseek-ai/cordis'
 import type z from '@deepseek-ai/schemastery'
+import { defineJsonProperty } from './json-property.ts'
 import { redactSecrets } from './redact.ts'
 import type { RedactedSecret } from './redact.ts'
 import type { SettingsNamespace, SettingsUpdateSource } from './types.ts'
@@ -153,7 +154,7 @@ export function deepEqualJson(a: unknown, b: unknown): boolean {
   const right = b as Record<string, unknown>
   const keys = Object.keys(left)
   if (keys.length !== Object.keys(right).length) return false
-  return keys.every(key => key in right && deepEqualJson(left[key], right[key]))
+  return keys.every(key => Object.hasOwn(right, key) && deepEqualJson(left[key], right[key]))
 }
 
 /**
@@ -217,7 +218,7 @@ function applyPathOp(section: Record<string, unknown>, op: SettingsPathOp): Reco
     const { [head]: _removed, ...kept } = section
     return kept
   }
-  const child = section[head]
+  const child = Object.hasOwn(section, head) ? section[head] : undefined
   if (!isPlainObject(child)) {
     // Unsetting through an absent path is already satisfied; setting through
     // one creates the intermediate objects it needs.
@@ -272,12 +273,10 @@ function cloneJsonShaped(
     if (isPlainObject(value)) {
       if (visiting.has(value)) throw reject('a circular reference', path)
       visiting.add(value)
-      // TODO(settings-json-properties): Use property-safe construction here and
-      // in mergeLayers so valid JSON keys such as "__proto__" remain own data.
       const out: Record<string, unknown> = {}
       for (const [key, entry] of Object.entries(value)) {
         if (entry === undefined) continue
-        out[key] = clone(entry, `${path}.${key}`)
+        defineJsonProperty(out, key, clone(entry, `${path}.${key}`))
       }
       visiting.delete(value)
       return out
@@ -299,7 +298,7 @@ function mergeLayers(under: unknown, over: unknown): unknown {
   if (!isPlainObject(under) || !isPlainObject(over)) return over
   const merged: Record<string, unknown> = { ...under }
   for (const [key, value] of Object.entries(over)) {
-    merged[key] = key in merged ? mergeLayers(merged[key], value) : value
+    defineJsonProperty(merged, key, Object.hasOwn(merged, key) ? mergeLayers(merged[key], value) : value)
   }
   return merged
 }
@@ -635,7 +634,7 @@ export abstract class SettingsProvider extends Service {
       // The write reached storage either way; the cache must say so. Commit
       // only when this registration is still the namespace owner — a fiber
       // disposed (or replaced) mid-persist must not receive the notification.
-      this.document[ns] = section
+      defineJsonProperty(this.document, ns, section)
       // TODO(settings-replacement-resync): Re-resolve any replacement registration
       // from this persisted section so an old in-flight write cannot leave it stale.
       if (this.registrations.get(ns) === registration && !this.isStopped()) {
@@ -685,7 +684,7 @@ export abstract class SettingsProvider extends Service {
 
   /** Read one namespace's raw user section, rejecting non-object sections. */
   private section(ns: SettingsNamespace): Record<string, unknown> | undefined {
-    const section = this.document[ns]
+    const section = Object.hasOwn(this.document, ns) ? this.document[ns] : undefined
     if (section === undefined) return undefined
     if (!isPlainObject(section)) {
       throw new TypeError(`settings section "${ns}" must be an object of keys`)

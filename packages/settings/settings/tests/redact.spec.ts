@@ -101,6 +101,14 @@ describe('redactSecrets', () => {
     expect(redactSecrets({ type: 'object' } as never, { k: 'v' })).toEqual({ value: { k: 'v' }, secrets: [] })
     expect(redactSecrets({ type: 'array' } as never, ['v'])).toEqual({ value: ['v'], secrets: [] })
   })
+
+  it.each(['object', 'dict'])('preserves special JSON property names in %s containers', (type) => {
+    const input = JSON.parse('{"__proto__":{"keep":true},"regular":"value"}') as Record<string, unknown>
+    const { value } = redactSecrets({ type } as never, input)
+    expect(value).toEqual(input)
+    expect(Object.hasOwn(value as object, '__proto__')).toBe(true)
+    expect(Object.getPrototypeOf(value)).toBe(Object.prototype)
+  })
 })
 
 describe('describe() layers and redaction', () => {

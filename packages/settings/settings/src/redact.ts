@@ -8,6 +8,7 @@
  */
 
 import type z from '@deepseek-ai/schemastery'
+import { defineJsonProperty } from './json-property.ts'
 
 /**
  * Minimal structural view of a live schemastery node. Only the relations the
@@ -60,13 +61,14 @@ function walk(node: SchemaNode | undefined, value: unknown, path: string[], secr
       const rebuilt: Record<string, unknown> = {}
       if (source !== undefined) {
         for (const [key, entry] of Object.entries(source)) {
-          if (key in properties) continue
-          rebuilt[key] = entry
+          if (Object.hasOwn(properties, key)) continue
+          defineJsonProperty(rebuilt, key, entry)
         }
       }
       for (const [key, child] of Object.entries(properties)) {
-        const stripped = walk(child, source?.[key], [...path, key], secrets)
-        if (stripped !== undefined) rebuilt[key] = stripped
+        const sourceValue = source !== undefined && Object.hasOwn(source, key) ? source[key] : undefined
+        const stripped = walk(child, sourceValue, [...path, key], secrets)
+        if (stripped !== undefined) defineJsonProperty(rebuilt, key, stripped)
       }
       return source === undefined && Object.keys(rebuilt).length === 0 ? value : rebuilt
     }
@@ -75,7 +77,7 @@ function walk(node: SchemaNode | undefined, value: unknown, path: string[], secr
       const rebuilt: Record<string, unknown> = {}
       for (const [key, entry] of Object.entries(value)) {
         const stripped = walk(node.inner, entry, [...path, key], secrets)
-        if (stripped !== undefined) rebuilt[key] = stripped
+        if (stripped !== undefined) defineJsonProperty(rebuilt, key, stripped)
       }
       return rebuilt
     }
