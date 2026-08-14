@@ -313,6 +313,34 @@ describe('dsh-tool-subagent', () => {
     expect(text(result)).toBe('late but fine')
   })
 
+  it('reserves a toolName while providers are absent and releases it on disposal', async () => {
+    const ctx = new Context()
+    await ctx.plugin(SystemPrompt)
+    await ctx.plugin(ToolRuntime)
+    await ctx.plugin(SubagentRuntime)
+
+    const first = await ctx.plugin(tool, { provider: 'later-a', toolName: 'shared_subagent' })
+    let duplicateError: unknown
+    try {
+      await ctx.plugin(tool, { provider: 'later-b', toolName: 'shared_subagent' })
+    } catch (error: unknown) {
+      duplicateError = error
+    }
+    expect(String(duplicateError)).toContain(
+      'toolName "shared_subagent" is already reserved by another tool-subagent instance',
+    )
+
+    await mock.mountScriptedProvider(ctx, { name: 'later-a' })
+    expect(ctx.tools.schemas().some(schema => schema.name === 'shared_subagent')).toBe(true)
+    await mock.mountScriptedProvider(ctx, { name: 'later-b' })
+    expect(ctx.subagents.getProvider('later-b')).toBeDefined()
+
+    await first.dispose()
+    expect(ctx.tools.schemas().some(schema => schema.name === 'shared_subagent')).toBe(false)
+    await ctx.plugin(tool, { provider: 'later-b', toolName: 'shared_subagent' })
+    expect(ctx.tools.schemas().some(schema => schema.name === 'shared_subagent')).toBe(true)
+  })
+
   it('keeps continuable guidance empty while its provider is absent', async () => {
     const ctx = new Context()
     await ctx.plugin(SystemPrompt)
