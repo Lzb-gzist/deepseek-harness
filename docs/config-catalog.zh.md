@@ -691,6 +691,8 @@ export interface Config {
   defaultTimeoutMs?: number
   /** Character cap for the `hook/result` event's persisted stderr summary. */
   stderrSummaryMaxChars?: number
+  /** Consecutive blocking Stop results allowed before the turn stops (default: 8). */
+  stopHookBlockCap?: number
 }
 ```
 

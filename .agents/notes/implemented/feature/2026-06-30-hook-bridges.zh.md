@@ -55,10 +55,14 @@ Claude Code 始终导出 `CLAUDE_PROJECT_DIR`，常见的未修改钩子引用 `
 
 钩子在 agent 的会话工作区中运行，因此相对路径指向用户的项目。`configPath` 相对于进程启动时的 cwd 解析一次，适用于所有会话。按会话的项目本地发现仍推迟在 `TODO(per-session-hook-config)` 下。
 
+### Claude Stop 重入有明确上限
+
+CC 桥接使用按 agent 隔离的弱引用记录，并以当前开启轮次为键，追踪连续阻塞的 `Stop` 结果。首次 Stop payload 报告 `stop_hook_active: false`；同一链中每次强制 continuation 重入都报告 `true`。非阻塞结果或新轮次会重置该链。默认 `stopHookBlockCap: 8` 时，在运行第九个连续 hook 之前，桥接会清除记录、写入警告并允许本轮停止。该上限是正整数插件配置；这个显式配置是 harness 对 Claude Code 环境级覆盖的对应能力，并未实现其环境变量本身。Codex 的文档协议没有等效上限，因此仍不对其设置上限。
+
 ## 推迟的兼容性缺口
 
 - **工具输入重写。** CC/Codex 的 `updatedInput` 被记录日志并发出警告，但不予执行——输入重写是一个推迟的一致性设计问题（见 [pre-tool-input-rewrite Agent Note](../../proposed/feature/2026-06-30-pre-tool-input-rewrite.md)），因为 pre-execution 参数被 `tool/call` 审计、`assistant/message` 历史和工具展示共同读取，诚实的重写是一个设计单元，而非一个字段。
-- **Stop 循环防护**（`TODO(stop-loop-guard)`）。Claude Code 提供 `stop_hook_active` 并在连续八次阻塞后覆盖钩子；Codex 提供 `stop_hook_active` 但未记录等效上限。两个桥接始终报告 `false`，因此一个无条件阻塞的 Stop 钩子会在每一步强制继续——在状态追踪落地之前，钩子作者必须自行限制。
+- **Codex Stop 循环防护。** Codex 提供 `stop_hook_active`，但未记录等效的连续阻塞上限。其桥接仍报告 `false`，因此无条件阻塞的 Codex Stop 钩子必须自行限制；Claude 桥接已按上文设置边界。
 - **钩子 `continue:false`（硬停止）。** 钩子可以请求终止整个运行（CC/Codex `continue:false`）；共享合并将其折叠为 `MergedHookOutcome.stop`/`stopReason`，但没有桥接对其采取行动（`TODO(hook-continue-false)`）——拦截点尚无「硬停止 agent」原语（Decision 阻塞/引导的是单个点，而非整个运行）。与循环防护工作一同推迟；轮中请求会将停止请求记录在 `hook/result` 中，钩子在此期间保留其逐点效果（决策/上下文）。
 - **配置发现。** 路径在 `cordis.yml` 中显式指定且为进程级（见上文）；完整的多层 CC/Codex 优先级遍历、按会话的项目本地发现以及信任/hash 模型未被重新实现（`TODO(per-session-hook-config)`）。
 - **Session-start / subagent-start 上下文为尽力而为（`TODO(session-start-gating)`）。** 两个钩子以 detached 方式运行，不阻塞启动流程，因此其上下文在就绪时注入，但可能错过首个请求或短命的 subagent。要保证首请求送达，需要一个 awaited 的启动扩展点。

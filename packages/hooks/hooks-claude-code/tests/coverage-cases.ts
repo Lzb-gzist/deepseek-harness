@@ -37,7 +37,13 @@ function hooks(d: string, h: unknown): string {
   writeFileSync(join(d, 'hooks.json'), JSON.stringify({ hooks: h })); return join(d, 'hooks.json')
 }
 
-type HarnessOpts = { pluginRoot?: string; projectDir?: string; stderrSummaryMaxChars?: number; sessionRoot?: string }
+type HarnessOpts = {
+  pluginRoot?: string
+  projectDir?: string
+  stderrSummaryMaxChars?: number
+  stopHookBlockCap?: number
+  sessionRoot?: string
+}
 async function harness(configPath: string, adapter: MockAdapter, opts: HarnessOpts = {}): Promise<Context> {
   const ctx = new Context()
   await mountAgentLoopTestDependencies(ctx)
@@ -174,13 +180,15 @@ export function defineCoverageCases(group: CoverageGroup): void {
       expect(res?.type === 'hook/result' && res.data.stderrSummary?.length).toBe(501) // default 500-char cap + ellipsis
     })
 
-    it('rejects a non-positive or fractional stderrSummaryMaxChars at load', async () => {
+    it('rejects non-positive or fractional integer config at load', async () => {
       const d = dir()
       const path = hooks(d, {})
       for (const bad of [0, -5, 1.5, Number.NaN]) {
         const adapter = new MockAdapter([])
         await expect(harness(path, adapter, { stderrSummaryMaxChars: bad }))
           .rejects.toThrow(/hooks-claude-code: stderrSummaryMaxChars must be a positive integer/)
+        await expect(harness(path, adapter, { stopHookBlockCap: bad }))
+          .rejects.toThrow(/hooks-claude-code: stopHookBlockCap must be a positive integer/)
       }
     })
 
@@ -200,6 +208,60 @@ export function defineCoverageCases(group: CoverageGroup): void {
   })
 
   if (group === 'stop') describe('hooks-claude-code coverage — Stop continuation + subagent inject/catch', () => {
+    it('caps an unconditional Stop hook after eight blocks instead of requesting forever', async () => {
+      const d = dir()
+      const s = sh(d, 'stop.sh', '#!/usr/bin/env bash\necho "keep working" >&2\nexit 2\n')
+      const path = hooks(d, { Stop: [{ hooks: [{ type: 'command', command: s }] }] })
+      const adapter = new MockAdapter(Array.from({ length: 9 }, (_, index) => textResponse(`step-${index + 1}`)))
+      const ctx = await harness(path, adapter)
+      const warn = vi.fn()
+      ctx.logger.warn = warn as never
+      const agent = ctx.agentLoop.create(SessionId('cap'), { provider: 'mock', model: 'mock' })
+      agent.followup(createUserMessage({ content: [{ type: 'text', text: 'go' }], source: { kind: 'user' } }))
+      await waitForIdle(ctx, agent)
+      expect(adapter.requests).toHaveLength(9)
+      expect(events(agent).filter(e => e.type === 'hook/result' && e.data.point === 'Stop')).toHaveLength(8)
+      expect(warn).toHaveBeenCalledWith(expect.stringContaining('Stop hook block cap (8) reached'))
+      const turnEnd = events(agent).findLast(e => e.type === 'turn/end')
+      expect(turnEnd?.type === 'turn/end' && turnEnd.data.reason.kind).toBe('completed')
+    }, 15_000)
+
+    it('marks Stop re-entry active and resets the chain after a non-blocking result', async () => {
+      const d = dir()
+      const count = join(d, 'count')
+      const s = sh(d, 'stop.sh', `#!/usr/bin/env bash
+n=0
+if [ -e "${count}" ]; then n=$(tr -d '\\n' < "${count}"); fi
+n=$((n + 1))
+printf '%s' "$n" > "${count}"
+cat > "${d}/payload-$n"
+if [ $((n % 2)) -eq 1 ]; then echo "continue" >&2; exit 2; fi
+`)
+      const path = hooks(d, { Stop: [{ hooks: [{ type: 'command', command: s }] }] })
+      const adapter = new MockAdapter([textResponse('one'), textResponse('two'), textResponse('three'), textResponse('four')])
+      const ctx = await harness(path, adapter)
+      const agent = ctx.agentLoop.create(SessionId('active'), { provider: 'mock', model: 'mock' })
+      agent.followup(createUserMessage({ content: [{ type: 'text', text: 'first' }], source: { kind: 'user' } }))
+      await waitForIdle(ctx, agent)
+      agent.followup(createUserMessage({ content: [{ type: 'text', text: 'second' }], source: { kind: 'user' } }))
+      await waitForIdle(ctx, agent)
+      const active = [1, 2, 3, 4].map(index => (JSON.parse(readFileSync(join(d, `payload-${index}`), 'utf8')) as { stop_hook_active: boolean }).stop_hook_active)
+      expect(active).toEqual([false, true, false, true])
+    })
+
+    it('honors a smaller configured Stop block cap', async () => {
+      const d = dir()
+      const s = sh(d, 'stop.sh', '#!/usr/bin/env bash\necho "continue" >&2\nexit 2\n')
+      const path = hooks(d, { Stop: [{ hooks: [{ type: 'command', command: s }] }] })
+      const adapter = new MockAdapter([textResponse('one'), textResponse('two')])
+      const ctx = await harness(path, adapter, { stopHookBlockCap: 1 })
+      const agent = ctx.agentLoop.create(SessionId('small-cap'), { provider: 'mock', model: 'mock' })
+      agent.followup(createUserMessage({ content: [{ type: 'text', text: 'go' }], source: { kind: 'user' } }))
+      await waitForIdle(ctx, agent)
+      expect(adapter.requests).toHaveLength(2)
+      expect(events(agent).filter(e => e.type === 'hook/result' && e.data.point === 'Stop')).toHaveLength(1)
+    })
+
     it('a Stop hook that blocks (exit 2) forces the turn to continue (CC dialect)', async () => {
       const d = dir()
       const marker = join(d, 'fired')

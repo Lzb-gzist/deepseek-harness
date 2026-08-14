@@ -67,6 +67,8 @@ export interface Config {
   defaultTimeoutMs?: number
   /** Character cap for the `hook/result` event's persisted stderr summary. */
   stderrSummaryMaxChars?: number
+  /** Consecutive blocking Stop results allowed before the turn stops (default: 8). */
+  stopHookBlockCap?: number
 }
 
 export const Config: z<Config> = z.object({
@@ -75,6 +77,7 @@ export const Config: z<Config> = z.object({
   projectDir: z.string(),
   defaultTimeoutMs: z.number().default(DEFAULT_HOOK_TIMEOUT_MS),
   stderrSummaryMaxChars: z.number().default(DEFAULT_STDERR_SUMMARY_MAX_CHARS),
+  stopHookBlockCap: z.number().default(8),
 })
 
 /** A stable per-handler id so an invoked/result pair correlates in the log. */
@@ -97,6 +100,8 @@ export function apply(ctx: Context, config: Config): void {
   // Validate before config parsing so a bad value cannot be hidden by its early return.
   const stderrSummaryMaxChars = config.stderrSummaryMaxChars ?? DEFAULT_STDERR_SUMMARY_MAX_CHARS
   assertPositiveInteger('stderrSummaryMaxChars', stderrSummaryMaxChars)
+  const stopHookBlockCap = config.stopHookBlockCap ?? 8
+  assertPositiveInteger('stopHookBlockCap', stopHookBlockCap)
   const defaultTimeoutMs = config.defaultTimeoutMs ?? DEFAULT_HOOK_TIMEOUT_MS
   // Parse once at load. A read or parse failure logs and registers nothing.
   let parsed: ClaudeCodeHookConfig = {}
@@ -123,6 +128,7 @@ export function apply(ctx: Context, config: Config): void {
   // handle unregisters the agent. Every retained entry relies on that paired
   // end; a producer that can omit it must provide another release edge.
   const subagentChildren = new Map<SubagentRunId, Agent>()
+  const stopBlockChains = new WeakMap<Agent, { turn: number; blocks: number }>()
   ctx.effect(() => () => detached.drain(), 'hooks-claude-code: drain detached hook runs')
 
   /**
@@ -265,14 +271,24 @@ export function apply(ctx: Context, config: Config): void {
   })
 
   // A blocking Stop hook steers at the stopping boundary, which makes the
-  // machine observe pending input and run another step.
-  // TODO(stop-loop-guard): cap consecutive forced continuations; hooks must self-limit meanwhile.
+  // machine observe pending input and run another step. The chain is scoped to
+  // one agent turn; the reference bridge overrides the hook after eight blocks.
   ctx.on('agent/turn-stopping', async ({ agent, turn, signal }): Promise<void> => {
-    const merged = await runPoint('Stop', '', stopPayload(ctx, agent), { agent, turn, signal })
+    const previous = stopBlockChains.get(agent)
+    const blocks = previous?.turn === turn ? previous.blocks : 0
+    if (blocks >= stopHookBlockCap) {
+      stopBlockChains.delete(agent)
+      ctx.logger.warn(`hooks-claude-code: Stop hook block cap (${stopHookBlockCap}) reached for session ${agent.session.header.id}; allowing the turn to stop`)
+      return
+    }
+    const merged = await runPoint('Stop', '', stopPayload(ctx, agent, blocks > 0), { agent, turn, signal })
     if (merged.decision === 'deny') {
       // A blocking Stop hook forces continuation.
+      stopBlockChains.set(agent, { turn, blocks: blocks + 1 })
       const text = merged.reason ?? 'continue: blocked by Stop hook'
       agent.steer(createUserMessage({ content: [{ type: 'text', text }], source: PLUGIN_SOURCE }))
+    } else {
+      stopBlockChains.delete(agent)
     }
   })
 
@@ -342,8 +358,8 @@ function preToolPayload(ctx: Context, exec: ToolExecution): Record<string, unkno
 function postToolPayload(ctx: Context, exec: ToolExecution, result: ToolExecutionResult): Record<string, unknown> {
   return { ...base(ctx, exec.agent, 'PostToolUse'), tool_name: exec.name, tool_input: exec.arguments, tool_use_id: exec.callId, tool_response: blocksToText(result.content) }
 }
-function stopPayload(ctx: Context, agent: Agent): Record<string, unknown> {
-  return { ...base(ctx, agent, 'Stop'), stop_hook_active: false }
+function stopPayload(ctx: Context, agent: Agent, stopHookActive: boolean): Record<string, unknown> {
+  return { ...base(ctx, agent, 'Stop'), stop_hook_active: stopHookActive }
 }
 /**
  * Build a SubagentStart/SubagentStop payload from the CC base (the child's
