@@ -15,6 +15,7 @@ import {
   ancestorChain,
   descendantDirsBetween,
   findProjectRoot,
+  instructionReadBudget,
   probeScopeInstruction,
   readScopeInstruction,
   relativeDisplay,
@@ -328,6 +329,7 @@ export async function reconcileInstructionContext(
     if (directoryScopes === undefined) scopesByDirectory.set(directory, [scope])
     else directoryScopes.push(scope)
   }
+  const sourceBudget = instructionReadBudget(resolved.maxTotalSourceBytes)
   for (const [directory, directoryScopes] of scopesByDirectory) {
     const probedScopes: string[] = []
     for (const scope of directoryScopes) {
@@ -388,7 +390,13 @@ export async function reconcileInstructionContext(
         continue
       }
 
-      const file = await readScopeInstruction(probedFile, resolved.maxSourceBytes, fileSystem, options.signal)
+      const file = await readScopeInstruction(
+        probedFile,
+        resolved.maxSourceBytes,
+        fileSystem,
+        sourceBudget,
+        options.signal,
+      )
       if (file === undefined) continue
       const currentDigest = instructionContentSha1(file.content)
       const trimmedDigest = trimmedInstructionDigest(file.content)

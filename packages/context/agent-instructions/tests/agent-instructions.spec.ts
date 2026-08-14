@@ -505,6 +505,12 @@ describe('workspace context instruction discovery', () => {
       await expect(loadBaselineInstructions({
         cwd: root, dshHome: home, maxBytes: 65536, maxSourceBytes: Infinity,
       })).resolves.toBeUndefined()
+      await expect(loadBaselineInstructions({
+        cwd: root, dshHome: home, maxBytes: 65536, maxTotalSourceBytes: 0,
+      })).resolves.toBeUndefined()
+      await expect(loadBaselineInstructions({
+        cwd: root, dshHome: home, maxBytes: 65536, maxTotalSourceBytes: Infinity,
+      })).resolves.toBeUndefined()
     } finally {
       await rm(root, { recursive: true, force: true })
       await rm(home, { recursive: true, force: true })
@@ -2036,6 +2042,37 @@ describe('workspace context request injection', () => {
     }
   })
 
+  it('bounds aggregate baseline reads and spends the source budget on the most-specific directory first', async () => {
+    const root = resolve('/virtual/aggregate-budget-repo')
+    const cwd = join(root, 'pkg')
+    const home = resolve('/virtual/aggregate-budget-home')
+    const ctx = new Context()
+    try {
+      await ctx.plugin(RecordingFileSystem)
+      const fs = ctx.fs as RecordingFileSystem
+      const rootInstructions = join(root, 'AGENTS.md')
+      const leafInstructions = join(cwd, 'AGENTS.md')
+      fs.entries.set(join(root, '.git'), { type: 'directory' })
+      fs.entries.set(rootInstructions, { type: 'file', content: 'root!!' })
+      fs.entries.set(leafInstructions, { type: 'file', content: 'leaf!!' })
+      const options = {
+        cwd,
+        dshHome: home,
+        maxBytes: 65536,
+        maxSourceBytes: 6,
+        maxTotalSourceBytes: 6,
+      }
+
+      const rendered = await loadBaselineInstructions(options, fs)
+
+      expect(rendered?.text).toContain('leaf!!')
+      expect(rendered?.text).not.toContain('root!!')
+      expect(fs.readTargets).toEqual([leafInstructions])
+    } finally {
+      await ctx.fiber.dispose()
+    }
+  })
+
   it('rejects a provider-sized instruction file before reading content', async () => {
     const root = join(await tempRepo(), 'virtual-repo')
     const home = join(await tempRepo(), 'virtual-home')
@@ -3258,6 +3295,48 @@ describe('dynamic nested workspace context injection', () => {
     } finally {
       await ctx.fiber.dispose()
       await rm(dirname(root), { recursive: true, force: true })
+    }
+  })
+
+  it('shares the aggregate source budget across one dynamic reconciliation batch', async () => {
+    const root = resolve('/virtual/dynamic-aggregate-budget-repo')
+    const home = resolve('/virtual/dynamic-aggregate-budget-home')
+    const ctx = new Context()
+    try {
+      await ctx.plugin(RecordingFileSystem)
+      const fs = ctx.fs as RecordingFileSystem
+      const agents = join(root, 'pkg/AGENTS.md')
+      const claude = join(root, 'pkg/CLAUDE.md')
+      fs.entries.set(join(root, '.git'), { type: 'directory' })
+      fs.entries.set(agents, { type: 'file', content: 'first!' })
+      fs.entries.set(claude, { type: 'file', content: 'later!' })
+      fs.omitSizes.add(agents)
+      const agent = stubAgent(root)
+      const resolved = resolveConfig({
+        dshHome: home,
+        maxBytes: 65536,
+        maxSourceBytes: 6,
+        maxTotalSourceBytes: 6,
+        instructionFileCandidates: ['AGENTS.md', 'CLAUDE.md'],
+        localInstructionFileCandidates: [],
+      })
+
+      const result = await reconcileInstructionContext(agent, resolved, new WeakMap(), fs, {
+        authorityMessages: [],
+        scopeMessages: [],
+        touchedPaths: [join(root, 'pkg/file.txt')],
+        includeBaselineScopes: false,
+        signal: testToolSignal,
+      })
+
+      expect(result?.context.source).toMatchObject({
+        changes: [{ action: 'set', scope: sk('pkg', 'AGENTS.md') }],
+      })
+      expect(blocksText(result?.context.content)).toContain('first!')
+      expect(blocksText(result?.context.content)).not.toContain('later!')
+      expect(fs.readTargets).toEqual([agents])
+    } finally {
+      await ctx.fiber.dispose()
     }
   })
 
