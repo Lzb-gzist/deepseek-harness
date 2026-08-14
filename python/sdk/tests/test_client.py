@@ -9,7 +9,14 @@ from pathlib import Path
 
 import pytest
 
-from deepseek_harness import DeepSeekHarness, HarnessClient, HarnessConfig, Notification, SdkProtocolError
+from deepseek_harness import (
+    DEFAULT_MAX_STDERR_LINE_BYTES,
+    DeepSeekHarness,
+    HarnessClient,
+    HarnessConfig,
+    Notification,
+    SdkProtocolError,
+)
 
 
 def test_high_level_sdk_runs_turn_and_collects_final_response(tmp_path: Path) -> None:
@@ -715,6 +722,84 @@ for line in sys.stdin:
     ) as client:
         init = client.initialize(provider="deepseek-official", cwd="/workspace", model="dsagent")
         assert init.serverInfo.name == "fake-dsh"
+
+
+def test_client_bounds_oversized_stderr_line_and_keeps_following_diagnostics(
+    tmp_path: Path,
+) -> None:
+    script = tmp_path / "oversized_stderr_runtime.py"
+    script.write_text(
+        """
+import sys
+
+sys.stderr.write("x" * 65537 + "\\n")
+sys.stderr.write("useful diagnostic after oversized line\\n")
+sys.stderr.flush()
+""".strip()
+    )
+
+    client = HarnessClient(
+        HarnessConfig(
+            launch_args_override=(sys.executable, str(script)),
+            request_timeout_seconds=2,
+        )
+    )
+    client.start()
+    with pytest.raises(Exception) as exc_info:
+        client.initialize(provider="deepseek-official", cwd="/workspace", model="dsagent")
+
+    error_text = str(exc_info.value)
+    assert len(error_text) < 1024
+    assert "stderr line omitted: exceeded 65536 bytes" in error_text
+    assert "useful diagnostic after oversized line" in error_text
+
+
+@pytest.mark.parametrize("max_stderr_line_bytes", [0, -1, True, 1.5, "65536"])
+def test_client_rejects_invalid_stderr_line_byte_limit(
+    max_stderr_line_bytes: object,
+) -> None:
+    config = HarnessConfig()
+    config.max_stderr_line_bytes = max_stderr_line_bytes  # type: ignore[assignment]
+    with pytest.raises(
+        ValueError,
+        match="max_stderr_line_bytes must be a positive integer",
+    ):
+        HarnessClient(config)
+
+
+def test_stderr_line_byte_limit_default_and_high_level_propagation() -> None:
+    assert DEFAULT_MAX_STDERR_LINE_BYTES == 64 * 1024
+    harness = DeepSeekHarness(max_stderr_line_bytes=1234)
+    assert harness.config.max_stderr_line_bytes == 1234
+    assert harness.client.config.max_stderr_line_bytes == 1234
+
+
+def test_bounded_stderr_lines_count_utf8_bytes_and_handle_unterminated_eof() -> None:
+    from deepseek_harness.client import _iter_bounded_stderr_lines
+
+    chunks = iter(
+        [
+            b"1234\n\xc3",
+            b"\xa9\xc3",
+            b"\xa9\n\xc3\xa9",
+            b"\xc3\xa9x\nok\n",
+            b"z" * 5,
+        ]
+    )
+
+    class ChunkedReader:
+        def read1(self, _size: int) -> bytes:
+            return next(chunks, b"")
+
+    assert list(  # type: ignore[arg-type]
+        _iter_bounded_stderr_lines(ChunkedReader(), 4)
+    ) == [
+        bytearray(b"1234"),
+        bytearray("éé".encode()),
+        None,
+        bytearray(b"ok"),
+        None,
+    ]
 
 
 def test_client_request_times_out_when_bridge_does_not_respond(tmp_path: Path) -> None:

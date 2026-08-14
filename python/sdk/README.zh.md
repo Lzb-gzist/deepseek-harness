@@ -43,6 +43,12 @@ with DeepSeekHarness(
 
 `HarnessClient` 会在运行时进程的整个生命周期内保留已发现的 subagent 谱系。每次执行 `Session.run()` 时，`RunResult.notifications` 与 `on_notification` 会按协议传输顺序收到根会话及所有已知后代的通知，其中包括嵌套 subagent 的生命周期事件与会话事件。`RunResult.events` 只包含根会话事件，因此后代消息不会覆盖根会话回复。底层 `session_prompt()` 会立即返回已排队消息的 `MessageId`；绕过 `Session.run()` 的调用方必须自行负责后续的活动边界。
 
+## 限制运行时诊断
+
+运行时 stderr 是诊断文本，而不是 JSON-RPC 协议流量。SDK 会保留最新 400 行，并默认把每行限制在 64 KiB UTF-8 字节以内。某行一旦超过边界，SDK 会在 Python 物化完整行之前释放它，在诊断尾部用省略标记代替，并继续丢弃至该行的换行符。下一行仍会正常读取，因此一条异常诊断不会遮住后续有用信息。
+
+当部署需要不同边界时，可在 `DeepSeekHarness` / `DeepSeekHarnessConfig` 或底层 `HarnessConfig` 上把 `max_stderr_line_bytes` 设为其他正整数。提高它会增加一条运行时诊断最多保留的内存；降低它可能省略原本有用的长行。限制在 UTF-8 解码前按原始字节执行；未终止的超限行会被释放，并在 stderr 关闭时记录为省略标记。
+
 也可以通过 `DSH_CORDIS_CONFIG` 为运行时子进程指定配置。注入逻辑位于 `HarnessClient.start()`，因此底层客户端按默认方式启动时也具有该行为：如果启动方式最终解析为内置运行时，且既没有设置 `cordis`，也没有设置非空的 `DSH_CORDIS_CONFIG`（运行时将空值视为未设置，注入检查也是如此），系统就会使用内置默认配置；显式指定 `runtime_bin`、`bridge_bin` 或 `launch_args_override` 时，则会完全禁用该注入。运行时载体（生产用 exe 与仅限开发的 `node` 闭包）及其获取方式见 [sdk-runtime README](https://github.com/deepseek-ai/deepseek-harness/blob/master/python/sdk-runtime/README.md)。
 
 `cwd` 与 `runtime_cwd` 会在启动子进程、注入环境变量和协议握手前解析为绝对路径。公开 API 只暴露由 SDK 直接应用的选项：部署 persona 和持久化配置应在 `cordis.yml` 中定义；`session_root` 则保留为设置 `DSH_SESSION_ROOT` 的高层便捷参数。

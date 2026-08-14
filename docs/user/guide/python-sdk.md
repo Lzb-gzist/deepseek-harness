@@ -80,6 +80,19 @@ print(result.final_response)
 
 `DeepSeekHarness` starts the bundled runtime lazily and reuses it until the context manager exits. Reusing the same harness and session id preserves the session-owned Bash process, including its working directory, exported variables, and shell functions. Use a fresh session id for an independent task; reuse an id only when the next call should continue the same durable conversation.
 
+## Bound runtime diagnostics
+
+The SDK keeps the latest 400 stderr lines from the runtime so transport failures and timeouts include useful diagnostics. One newline-delimited line is limited to 64 KiB of UTF-8 bytes by default. An oversized or unterminated line is released without waiting for Python to allocate the whole value, appears as an omission marker, and does not prevent the reader from preserving later lines.
+
+Use a different positive-integer byte boundary only when the runtime's diagnostics require it:
+
+```python
+with DeepSeekHarness(max_stderr_line_bytes=16 * 1024) as harness:
+    result = harness.run("Inspect the repository.")
+```
+
+Higher values retain more memory for one diagnostic line; lower values can omit useful long diagnostics. This option controls stderr diagnostics only and does not change JSON-RPC messages on stdout.
+
 ## Understand the example composition
 
 | Property | Value |

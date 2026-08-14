@@ -80,6 +80,19 @@ print(result.final_response)
 
 `DeepSeekHarness` 会延迟启动内置运行时，并持续复用，直至退出上下文管理器。复用同一个 harness 与 session id 会保留该会话拥有的 Bash 进程，包括其工作目录、已导出的变量与 shell 函数。独立任务应使用新的 session id；只有下一次调用需要延续同一段持久化对话时，才复用原有 id。
 
+## 限制运行时诊断
+
+SDK 会保留运行时最新 400 行 stderr，使传输失败和超时能附带有用诊断。默认情况下，一条以换行分隔的诊断最多包含 64 KiB UTF-8 字节。超限或未终止的行会在 Python 分配完整内容前释放，并以省略标记呈现；读取器仍会继续保存后续行。
+
+只有运行时诊断确实需要时，才应改用其他正整数的字节边界：
+
+```python
+with DeepSeekHarness(max_stderr_line_bytes=16 * 1024) as harness:
+    result = harness.run("Inspect the repository.")
+```
+
+数值越高，一条诊断可能占用的内存越多；数值越低，越可能省略有用的长诊断。这个选项只控制 stderr 诊断，不会改变 stdout 上的 JSON-RPC 消息。
+
 ## 了解示例组合
 
 | 属性 | 值 |

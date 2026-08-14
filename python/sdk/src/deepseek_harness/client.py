@@ -9,8 +9,9 @@ import time
 import uuid
 from collections import deque
 from dataclasses import dataclass
+from io import BufferedReader, TextIOWrapper
 from pathlib import Path
-from typing import Callable, TypeAlias, TypeVar
+from typing import Callable, Iterator, TypeAlias, TypeVar, cast
 
 from pydantic import BaseModel
 
@@ -19,6 +20,9 @@ from .models import IncomingRequest, InitializeResponse, JsonObject, JsonValue, 
 
 ModelT = TypeVar("ModelT", bound=BaseModel)
 NotificationFilter: TypeAlias = Callable[[Notification], bool]
+
+DEFAULT_MAX_STDERR_LINE_BYTES = 64 * 1024
+_STDERR_READ_CHUNK_BYTES = 8 * 1024
 
 
 @dataclass(slots=True)
@@ -32,6 +36,7 @@ class HarnessConfig:
     env: dict[str, str] | None = None
     request_timeout_seconds: float | None = None
     shutdown_timeout_seconds: float | None = 1.0
+    max_stderr_line_bytes: int = DEFAULT_MAX_STDERR_LINE_BYTES
 
 
 class HarnessClient:
@@ -39,6 +44,9 @@ class HarnessClient:
 
     def __init__(self, config: HarnessConfig | None = None) -> None:
         self.config = config or HarnessConfig()
+        self._max_stderr_line_bytes = _validate_max_stderr_line_bytes(
+            self.config.max_stderr_line_bytes
+        )
         self._proc: subprocess.Popen[str] | None = None
         self._lock = threading.Lock()
         self._write_lock = threading.Lock()
@@ -337,8 +345,16 @@ class HarnessClient:
         proc = self._proc
         if proc is None or proc.stderr is None:
             return
-        for line in proc.stderr:
-            self._stderr_lines.append(line.rstrip())
+        stderr = cast(TextIOWrapper, proc.stderr)
+        stream = cast(BufferedReader, stderr.buffer)
+        for line in _iter_bounded_stderr_lines(stream, self._max_stderr_line_bytes):
+            if line is None:
+                self._stderr_lines.append(
+                    "stderr line omitted: exceeded "
+                    f"{self._max_stderr_line_bytes} bytes"
+                )
+                continue
+            self._stderr_lines.append(line.decode("utf-8", errors="replace").rstrip())
 
     def _handle_message(self, message: object) -> None:
         if not isinstance(message, dict):
@@ -551,6 +567,52 @@ class _SessionPromptResponse(BaseModel):
 
 class _ShutdownResponse(BaseModel):
     pass
+
+
+def _iter_bounded_stderr_lines(
+    stream: BufferedReader,
+    max_line_bytes: int,
+) -> Iterator[bytearray | None]:
+    """Yield bounded stderr lines; ``None`` represents one oversized line."""
+
+    buffer = bytearray()
+    discarding_oversized_line = False
+    while chunk := stream.read1(_STDERR_READ_CHUNK_BYTES):
+        offset = 0
+        while offset < len(chunk):
+            newline = chunk.find(b"\n", offset)
+            end = len(chunk) if newline < 0 else newline
+            if not discarding_oversized_line:
+                segment = chunk[offset:end]
+                if len(buffer) + len(segment) > max_line_bytes:
+                    buffer.clear()
+                    if newline < 0:
+                        discarding_oversized_line = True
+                    else:
+                        yield None
+                else:
+                    buffer.extend(segment)
+                    if newline >= 0:
+                        line = buffer
+                        buffer = bytearray()
+                        yield line
+            elif newline >= 0:
+                discarding_oversized_line = False
+                yield None
+            if newline < 0:
+                break
+            offset = newline + 1
+
+    if discarding_oversized_line:
+        yield None
+    elif buffer:
+        yield buffer
+
+
+def _validate_max_stderr_line_bytes(value: object) -> int:
+    if isinstance(value, bool) or not isinstance(value, int) or value < 1:
+        raise ValueError("max_stderr_line_bytes must be a positive integer")
+    return value
 
 
 def _int_or_none(value: object) -> int | None:

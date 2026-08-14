@@ -1,0 +1,6 @@
+# Bilingual-pair consistency record (docs/i18n/README.md): the git blob hash of each
+# side as of the last confirmed-consistent state. Both languages carry equal authority;
+# after editing either side, bring the other along and re-record with:
+#   pnpm run verify-translation-pairing --write .agents/notes/implemented/bug-fix/2026-08-15-python-sdk-stderr-frame-byte-limit.md
+2026-08-15-python-sdk-stderr-frame-byte-limit.md: a9fbe9e56a96aa0e4f910d569363a378691bd350
+2026-08-15-python-sdk-stderr-frame-byte-limit.zh.md: 3c6a28d905f1abfa885fc860758d879d043e0e77
