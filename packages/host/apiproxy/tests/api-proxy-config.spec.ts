@@ -225,12 +225,12 @@ async function collectHost(
  * @param ns - the namespace whose stored section changed.
  * @returns the expected wrapper frame.
  */
-function forwardedSettings(ns: string): HostFrame {
+function forwardedSettings(ns: string): Record<string, unknown> {
   return {
     type: 'host/remote-event',
     event: 'settings/document-updated',
     // The revision is the Host's own counter, so the matcher is the assertion.
-    args: [ns, expect.any(Number)], // oxlint-disable-line typescript/no-unsafe-assignment
+    args: [ns, expect.any(Number)],
   }
 }
 
@@ -263,6 +263,47 @@ describe('settings domain', () => {
     expect(view.user).toEqual({ baseURL: 'https://user' })
     expect(view.secrets).toEqual([{ path: ['apiKey'], set: true }])
     expect(JSON.stringify(value)).not.toContain('user-secret')
+  })
+
+  it('fails closed on an unprovable secret shape without echoing values or writing', async () => {
+    const ctx = await harness({ settings: {
+      doc: { 'llm-deepseek': { auth: { token: 'sk-wire-secret' } } },
+    } })
+    ctx.settings.register(NS, z.object({
+      auth: z.union([z.object({ token: z.string().role('secret') }), z.string()]),
+    }))
+    const api = createApiProxy(ctx, DEFAULTS)
+
+    const described = expectErr(await api.settings.describe(request({})))
+    expect(described).toEqual({
+      code: 'internal',
+      message: 'settings schema cannot be safely redacted for wire exposure',
+      details: {},
+    })
+    expect(JSON.stringify(described)).not.toContain('sk-wire-secret')
+
+    const updated = expectErr(await api.settings.update(request({
+      ns: 'llm-deepseek',
+      patch: { auth: { token: 'sk-new-secret' } },
+    })))
+    expect(updated).toEqual(described)
+    expect(JSON.stringify(updated)).not.toContain('sk-new-secret')
+    expect(ctx.settings.describe()[0]?.user).toEqual({ auth: { token: 'sk-wire-secret' } })
+  })
+
+  it('removes a secret default from the schema envelope returned by the API', async () => {
+    const ctx = await harness()
+    ctx.settings.register(NS, z.object({
+      apiKey: z.string().role('secret').default('sk-schema-default'),
+      baseURL: z.string(),
+    }))
+    const api = createApiProxy(ctx, DEFAULTS)
+
+    const described = expectOk(await api.settings.describe(request({})))
+
+    expect(described.namespaces).toHaveLength(1)
+    expect(JSON.stringify(described)).not.toContain('sk-schema-default')
+    expect(described.namespaces[0]?.secrets).toEqual([{ path: ['apiKey'], set: true }])
   })
 
   it('opens the provider-resolved document without accepting a browser path', async () => {
@@ -329,7 +370,11 @@ describe('settings domain', () => {
     // onboarding namespace are intentionally admitted by this surface.
     const ctx = await harness()
     ctx.settings.register(NS, AdapterConfig)
-    ctx.settings.register(settingsNamespace('some-other-plugin'), z.object({ secretPath: z.string() }))
+    // This unexposed schema is intentionally unsafe for a wire proof. Filtering
+    // must happen before proof so it cannot deny the explicitly exposed set.
+    ctx.settings.register(settingsNamespace('some-other-plugin'), z.object({
+      auth: z.union([z.object({ token: z.string().role('secret') }), z.string()]).default('anonymous'),
+    }))
     ctx.settings.register(settingsNamespace('permission'), z.object({
       defaultPreset: z.union(['read-only', 'workspace-write']).required(),
     }), {
@@ -405,7 +450,8 @@ describe('settings domain', () => {
       expect(error.details).toEqual({ ns: 'some-other-plugin' })
     }
     // The write never reached the seam.
-    expect(ctx.settings.describe().find(d => String(d.ns) === 'some-other-plugin')?.value).toEqual({})
+    expect(ctx.settings.describe().find(d => String(d.ns) === 'some-other-plugin')?.value)
+      .toEqual({ auth: 'anonymous' })
   })
 
   it('serves product preference namespaces without invalidating the model catalog', async () => {

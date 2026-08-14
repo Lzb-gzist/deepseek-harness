@@ -95,7 +95,7 @@ interface SettingsScope<T> {
 
 ## Descriptors
 
-`describe()` serializes every registered namespace for configuration surfaces: the schemastery `toJSON()` envelope drives schema-rendered forms, the resolved value fills them, and the detached `base`/`user` layers let a form mark user-overridden fields by presence. `describe({ redactSecrets: true })` — mandatory on every wire surface — strips `role('secret')` fields from all three layers and enumerates their `{path, set}` slots so a page can render write-only inputs without ever receiving a secret.
+`describe()` serializes registered namespaces for same-process configuration surfaces: the schemastery `toJSON()` envelope drives schema-rendered forms, the resolved value fills them, and the detached `base`/`user` layers let a form mark user-overridden fields by presence. Protocol adapters use `describeForWire(namespaces?)`, which strips `role('secret')` fields from all three layers, sanitizes schema defaults, and enumerates `{path, set}` slots. Its structural proof accepts object, dict, array, and tuple paths; secret-bearing opaque composition or an unknown schema extension fails closed with a value-free error before any selected descriptor is returned. The allowlist limits the proof to namespaces that adapter exposes.
 
 ```ts type-equiv
 /** One registered namespace as surfaced to configuration UIs. */
@@ -145,8 +145,11 @@ type SettingsPathOp =
 interface SettingsDescribeOptions {
   /**
    * Strip `role('secret')` fields from `value`/`base`/`user` and enumerate
-   * them in each descriptor's `secrets`. Every wire surface MUST pass this;
-   * the verbatim default exists for same-process configuration UIs only.
+   * them in each descriptor's `secrets`. This mode also proves the schema's
+   * secret-bearing paths are supported and strips secret schema defaults;
+   * an unprovable schema throws {@link SettingsWireSafetyError}. Every wire
+   * surface MUST use this or {@link SettingsProvider.describeForWire}; the
+   * verbatim default exists for same-process configuration UIs only.
    */
   redactSecrets?: boolean
 }
@@ -206,6 +209,18 @@ register<T>(ns: SettingsNamespace, schema: z<T>, options?: SettingsRegisterOptio
 describe(options?: SettingsDescribeOptions): SettingsDescriptor[]
 
 /**
+ * Describe every namespace through the fail-closed wire boundary. This is
+ * the non-optional form protocol adapters should call: unsupported
+ * secret-bearing schema composition rejects before any descriptor is returned.
+ * An allowlist lets a wire prove only the namespaces it actually exposes,
+ * so an unrelated same-process namespace cannot deny service to the adapter.
+ * @param namespaces - optional namespace allowlist; omit to describe all.
+ * @returns redacted descriptors with sanitized serialized schemas.
+ * @throws {SettingsWireSafetyError} when redaction coverage cannot be proven.
+ */
+describeForWire(namespaces?: readonly string[]): SettingsDescriptor[]
+
+/**
  * Read one registered namespace's resolved value.
  * @param ns - the namespace to read.
  * @returns the resolved value, or `undefined` while unregistered.
@@ -252,7 +267,7 @@ async replace(ns: SettingsNamespace, section: object, expectedRevision?: number)
 async mutate(ns: SettingsNamespace, ops: readonly SettingsPathOp[], expectedRevision?: number): Promise<void>
 ```
 
-Source: [`packages/settings/settings/src/index.ts:350`](../../packages/settings/settings/src/index.ts)
+Source: [`packages/settings/settings/src/index.ts:354`](../../packages/settings/settings/src/index.ts)
 
 <a id="settings-events"></a>
 

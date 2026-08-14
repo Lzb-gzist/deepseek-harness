@@ -78,7 +78,7 @@ import type {} from '@deepseek-ai/dsh-skill'
 // The settings/credentials seams: brand guards run at this wire boundary; the
 // service reads stay optional (`ctx.get`) so a composition without either
 // provider still serves every other domain.
-import { SettingsConflictError, settingsNamespace } from '@deepseek-ai/dsh-settings'
+import { SettingsConflictError, SettingsWireSafetyError, settingsNamespace } from '@deepseek-ai/dsh-settings'
 import type { SettingsDescriptor, SettingsNamespace, SettingsPathOp } from '@deepseek-ai/dsh-settings'
 import { credentialRef } from '@deepseek-ai/dsh-credentials'
 // Value edge: the rename impl narrows the title service's validation failure; the import also resolves `ctx.get('sessionTitle')`.
@@ -1871,6 +1871,16 @@ export function createApiProxy(ctx: Context, defaults: ApiProxyDefaults): ApiPro
     return { code: 'internal', message: 'settings service is absent: this deployment does not mount a settings provider (e.g. @deepseek-ai/dsh-settings-file) in its composition', details: {} }
   }
 
+  /** Collapse wire-safety failures to a value-free diagnostic. */
+  function settingsWireUnsafe(error: unknown): RpcError | undefined {
+    if (!(error instanceof SettingsWireSafetyError)) return undefined
+    return {
+      code: 'internal',
+      message: 'settings schema cannot be safely redacted for wire exposure',
+      details: {},
+    }
+  }
+
   /** Open one Host-resolved target and map native failures onto the wire vocabulary. */
   async function openTarget(
     request: RpcRequest<unknown>, path: string, signal: AbortSignal,
@@ -2008,13 +2018,23 @@ export function createApiProxy(ctx: Context, defaults: ApiProxyDefaults): ApiPro
     }
     if (!exposedNamespaces().has(ns)) return notExposed(request, ns)
     try {
+      // Prove the response shape before performing a write; otherwise a schema
+      // that cannot be returned safely could persist a change and only then
+      // turn the acknowledgement into an error.
+      settings.describeForWire([ns])
+    } catch (error: unknown) {
+      const unsafe = settingsWireUnsafe(error)
+      if (unsafe !== undefined) return err(request, unsafe)
+      throw error
+    }
+    try {
       if (mode === 'update') await settings.update(branded, section, expectedRevision)
       else if (mode === 'replace') await settings.replace(branded, section, expectedRevision)
       else await settings.mutate(branded, section as SettingsPathOp[], expectedRevision)
     } catch (error: unknown) {
       return rejected(error)
     }
-    const descriptor = settings.describe({ redactSecrets: true }).find(candidate => candidate.ns === branded)
+    const descriptor = settings.describeForWire([ns]).find(candidate => candidate.ns === branded)
     if (descriptor === undefined) {
       // The write committed but the namespace vanished before this read: only
       // a concurrent registrant disposal can produce it.
@@ -3262,13 +3282,17 @@ export function createApiProxy(ctx: Context, defaults: ApiProxyDefaults): ApiPro
         const settings = ctx.get('settings')
         if (settings === undefined) return Promise.resolve(err(request, settingsAbsent()))
         const exposed = exposedNamespaces()
-        return Promise.resolve(ok(request, {
-          writable: settings.writable,
-          hasDocument: settings.documentPath !== undefined,
-          namespaces: settings.describe({ redactSecrets: true })
-            .filter(descriptor => exposed.has(String(descriptor.ns)))
-            .map(namespaceView),
-        }))
+        try {
+          return Promise.resolve(ok(request, {
+            writable: settings.writable,
+            hasDocument: settings.documentPath !== undefined,
+            namespaces: settings.describeForWire([...exposed]).map(namespaceView),
+          }))
+        } catch (error: unknown) {
+          const unsafe = settingsWireUnsafe(error)
+          if (unsafe !== undefined) return Promise.resolve(err(request, unsafe))
+          throw error
+        }
       },
       async openDocument(request, signal) {
         const settings = ctx.get('settings')

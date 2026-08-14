@@ -1,7 +1,7 @@
 import { describe, expect, it } from 'vitest'
 import { Context } from '@deepseek-ai/cordis'
 import z from '@deepseek-ai/schemastery'
-import { redactSecrets, settingsNamespace } from '../src/index.ts'
+import { redactSecrets, serializeSchemaForWire, settingsNamespace } from '../src/index.ts'
 import { MemorySettings } from './memory.ts'
 
 const Profile = z.object({
@@ -96,6 +96,52 @@ describe('redactSecrets', () => {
     ])
   })
 
+  it('redacts secret positions in tuples', () => {
+    const Pair = z.tuple([z.string().role('secret'), z.string()])
+    const { value, secrets } = redactSecrets(Pair as z<never>, ['sk-tuple', 'visible'])
+    expect(value).toEqual([undefined, 'visible'])
+    expect(secrets).toEqual([{ path: ['0'], set: true }])
+  })
+
+  it.each([
+    ['union', z.union([z.object({ token: z.string().role('secret') }), z.string()])],
+    ['intersection', z.intersect([z.object({ token: z.string().role('secret') }), z.object({ label: z.string() })])],
+    ['transform', z.transform(z.object({ token: z.string().role('secret') }), value => value, true)],
+    ['lazy', z.lazy(() => z.object({ token: z.string().role('secret') }))],
+  ])('rejects secret-bearing %s composition at the wire proof', (_type, schema) => {
+    expect(() => serializeSchemaForWire(schema as z<never>))
+      .toThrow(/cannot be safely redacted for wire exposure/)
+  })
+
+  it('allows opaque composition that has no secret descendants', () => {
+    const SafeUnion = z.object({ mode: z.union(['fast', 'careful']).default('fast') })
+    expect(() => serializeSchemaForWire(SafeUnion as z<never>)).not.toThrow()
+  })
+
+  it('redacts secrets nested inside a container schema default', () => {
+    const RootDefault = z.object({
+      token: z.string().role('secret'),
+      label: z.string(),
+    }).default({ token: 'sk-root-default', label: 'visible' })
+    const serialized = serializeSchemaForWire(RootDefault as z<never>)
+    expect(JSON.stringify(serialized)).not.toContain('sk-root-default')
+    expect(JSON.stringify(serialized)).toContain('visible')
+  })
+
+  it('collapses schema serialization failures to a value-free diagnostic', () => {
+    const Broken = z.string()
+    Broken.toJSON = () => { throw new Error('sk-error-secret') }
+    let failure: unknown
+    try {
+      serializeSchemaForWire(Broken as z<never>)
+    } catch (error) {
+      failure = error
+    }
+    expect(failure).toBeInstanceOf(TypeError)
+    expect(String(failure)).toContain('cannot be safely redacted for wire exposure')
+    expect(String(failure)).not.toContain('sk-error-secret')
+  })
+
   it('tolerates structural nodes missing their relation maps', () => {
     expect(redactSecrets({ type: 'dict' } as never, { k: 'v' })).toEqual({ value: { k: 'v' }, secrets: [] })
     expect(redactSecrets({ type: 'object' } as never, { k: 'v' })).toEqual({ value: { k: 'v' }, secrets: [] })
@@ -164,5 +210,53 @@ describe('describe() layers and redaction', () => {
     expect(descriptor?.secrets).toEqual([{ path: ['apiKey'], set: true }])
     const [verbatim] = ctx.settings.describe()
     expect(verbatim?.value).toEqual({ apiKey: 'user-key', baseURL: 'https://user' })
+  })
+
+  it('fails closed when a secret is reachable only through a union branch', async () => {
+    const ctx = await boot({
+      adapter: { auth: { kind: 'token', token: 'sk-union-secret' } },
+    })
+    const UnsafeUnion = z.object({
+      auth: z.union([
+        z.object({ kind: z.const('token'), token: z.string().role('secret') }),
+        z.object({ kind: z.const('anonymous') }),
+      ]),
+    })
+    ctx.settings.register(NS, UnsafeUnion)
+
+    expect(() => ctx.settings.describe({ redactSecrets: true }))
+      .toThrow(/cannot be safely redacted for wire exposure/)
+  })
+
+  it('removes secret defaults from the serialized wire schema', async () => {
+    const ctx = await boot()
+    const DefaultedSecret = z.object({
+      apiKey: z.string().role('secret').default('sk-default-secret'),
+      baseURL: z.string(),
+    })
+    ctx.settings.register(NS, DefaultedSecret)
+
+    const [descriptor] = ctx.settings.describe({ redactSecrets: true })
+
+    expect(JSON.stringify(descriptor?.schema)).not.toContain('sk-default-secret')
+    expect(descriptor?.value).toEqual({ baseURL: undefined })
+    expect(descriptor?.secrets).toEqual([{ path: ['apiKey'], set: true }])
+    expect(JSON.stringify(ctx.settings.describe()[0]?.schema)).toContain('sk-default-secret')
+  })
+
+  it('proves only allowlisted namespaces for a wire adapter', async () => {
+    const ctx = await boot({
+      adapter: { baseURL: 'https://safe' },
+      unsafe: { auth: { token: 'sk-unexposed' } },
+    })
+    ctx.settings.register(NS, Profile)
+    ctx.settings.register(settingsNamespace('unsafe'), z.object({
+      auth: z.union([z.object({ token: z.string().role('secret') }), z.string()]),
+    }))
+
+    const descriptors = ctx.settings.describeForWire([String(NS)])
+
+    expect(descriptors.map(descriptor => descriptor.ns)).toEqual([NS])
+    expect(JSON.stringify(descriptors)).not.toContain('sk-unexposed')
   })
 })

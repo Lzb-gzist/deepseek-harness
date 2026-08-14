@@ -1,9 +1,11 @@
 /**
  * settings domain contract: the web face of the user-settings seam
  * (`ctx.settings`). Every payload that leaves this domain is redacted by the
- * seam (`describe({ redactSecrets: true })` semantics): `role('secret')`
- * fields never ride a response in any layer, and the `secrets` slot list is
- * how a form learns a write-only field exists and whether it is configured.
+ * seam (`describeForWire()` semantics): `role('secret')` fields never ride a
+ * response in any layer or serialized schema default, and the `secrets` slot
+ * list is how a form learns a write-only field exists and whether it is
+ * configured. A secret-bearing schema shape the seam cannot prove safe makes
+ * the request fail closed with a value-free internal error.
  */
 
 import type { RpcRequest, RpcResponse } from './rpc.ts'

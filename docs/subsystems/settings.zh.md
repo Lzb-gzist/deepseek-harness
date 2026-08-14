@@ -95,7 +95,7 @@ interface SettingsScope<T> {
 
 ## 描述符
 
-`describe()` 为配置界面序列化每个已注册 namespace：schemastery 的 `toJSON()` 封装结构驱动 schema 渲染的表单，解析值填充表单，分离出的 `base`/`user` 层让表单按字段是否出现在 user 层标注「用户已覆盖」。`describe({ redactSecrets: true })`——每个对外传输接口都必须传入——从三层剥离 `role('secret')` 字段并枚举其 `{path, set}` slot，页面因此能渲染只写输入框而永远收不到机密值。
+`describe()` 为同进程配置界面序列化已注册 namespace：schemastery 的 `toJSON()` 封装结构驱动 schema 渲染的表单，解析值填充表单，分离出的 `base`/`user` 层让表单按字段是否出现在 user 层标注「用户已覆盖」。协议适配器使用 `describeForWire(namespaces?)`：它从三层剥离 `role('secret')` 字段、净化 schema 默认值，并枚举 `{path, set}` slot。其结构化证明接受 object、dict、array 与 tuple 路径；带 secret 的不透明组合或未知 schema 扩展会在任何选定 descriptor 返回前，以不携带值的错误 fail-closed。allowlist 把证明范围限定到该适配器实际暴露的 namespace。
 
 ```ts type-equiv
 /** One registered namespace as surfaced to configuration UIs. */
@@ -145,8 +145,11 @@ type SettingsPathOp =
 interface SettingsDescribeOptions {
   /**
    * Strip `role('secret')` fields from `value`/`base`/`user` and enumerate
-   * them in each descriptor's `secrets`. Every wire surface MUST pass this;
-   * the verbatim default exists for same-process configuration UIs only.
+   * them in each descriptor's `secrets`. This mode also proves the schema's
+   * secret-bearing paths are supported and strips secret schema defaults;
+   * an unprovable schema throws {@link SettingsWireSafetyError}. Every wire
+   * surface MUST use this or {@link SettingsProvider.describeForWire}; the
+   * verbatim default exists for same-process configuration UIs only.
    */
   redactSecrets?: boolean
 }
@@ -206,6 +209,18 @@ register<T>(ns: SettingsNamespace, schema: z<T>, options?: SettingsRegisterOptio
 describe(options?: SettingsDescribeOptions): SettingsDescriptor[]
 
 /**
+ * Describe every namespace through the fail-closed wire boundary. This is
+ * the non-optional form protocol adapters should call: unsupported
+ * secret-bearing schema composition rejects before any descriptor is returned.
+ * An allowlist lets a wire prove only the namespaces it actually exposes,
+ * so an unrelated same-process namespace cannot deny service to the adapter.
+ * @param namespaces - optional namespace allowlist; omit to describe all.
+ * @returns redacted descriptors with sanitized serialized schemas.
+ * @throws {SettingsWireSafetyError} when redaction coverage cannot be proven.
+ */
+describeForWire(namespaces?: readonly string[]): SettingsDescriptor[]
+
+/**
  * Read one registered namespace's resolved value.
  * @param ns - the namespace to read.
  * @returns the resolved value, or `undefined` while unregistered.
@@ -252,7 +267,7 @@ async replace(ns: SettingsNamespace, section: object, expectedRevision?: number)
 async mutate(ns: SettingsNamespace, ops: readonly SettingsPathOp[], expectedRevision?: number): Promise<void>
 ```
 
-Source: [`packages/settings/settings/src/index.ts:350`](../../packages/settings/settings/src/index.ts)
+Source: [`packages/settings/settings/src/index.ts:354`](../../packages/settings/settings/src/index.ts)
 
 <a id="settings-events"></a>
 

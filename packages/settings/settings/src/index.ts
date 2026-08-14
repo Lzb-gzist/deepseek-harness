@@ -8,11 +8,12 @@
 
 import { Context, Service } from '@deepseek-ai/cordis'
 import type z from '@deepseek-ai/schemastery'
-import { redactSecrets } from './redact.ts'
+import { redactSecrets, serializeSchemaForWire } from './redact.ts'
 import type { RedactedSecret } from './redact.ts'
 import type { SettingsNamespace, SettingsUpdateSource } from './types.ts'
 
 export { redactSecrets } from './redact.ts'
+export { SettingsWireSafetyError, serializeSchemaForWire } from './redact.ts'
 export type { RedactedSecret, RedactedValue } from './redact.ts'
 export type { SettingsNamespace, SettingsUpdateSource } from './types.ts'
 
@@ -93,8 +94,11 @@ export interface SettingsDescriptor {
 export interface SettingsDescribeOptions {
   /**
    * Strip `role('secret')` fields from `value`/`base`/`user` and enumerate
-   * them in each descriptor's `secrets`. Every wire surface MUST pass this;
-   * the verbatim default exists for same-process configuration UIs only.
+   * them in each descriptor's `secrets`. This mode also proves the schema's
+   * secret-bearing paths are supported and strips secret schema defaults;
+   * an unprovable schema throws {@link SettingsWireSafetyError}. Every wire
+   * surface MUST use this or {@link SettingsProvider.describeForWire}; the
+   * verbatim default exists for same-process configuration UIs only.
    */
   redactSecrets?: boolean
 }
@@ -477,7 +481,15 @@ export abstract class SettingsProvider extends Service {
    * @returns one descriptor per registered namespace, in registration order.
    */
   describe(options?: SettingsDescribeOptions): SettingsDescriptor[] {
-    return [...this.registrations.values()].map((registration) => {
+    return this.describeRegistrations(this.registrations.values(), options)
+  }
+
+  /** Build descriptors for an already selected registration set. */
+  private describeRegistrations(
+    registrations: Iterable<SettingsRegistration>,
+    options?: SettingsDescribeOptions,
+  ): SettingsDescriptor[] {
+    return [...registrations].map((registration) => {
       let user: Record<string, unknown> | undefined
       try {
         user = this.section(registration.ns)
@@ -491,7 +503,9 @@ export abstract class SettingsProvider extends Service {
       const detachedUser = user === undefined ? undefined : structuredClone(user)
       const descriptor: SettingsDescriptor = {
         ns: registration.ns,
-        schema: registration.schema.toJSON(),
+        schema: options?.redactSecrets === true
+          ? serializeSchemaForWire(registration.schema as z<never>)
+          : registration.schema.toJSON(),
         value: registration.resolved,
         revision: registration.revision,
         ...base === undefined ? {} : { base },
@@ -509,6 +523,25 @@ export abstract class SettingsProvider extends Service {
         secrets: redacted.secrets,
       }
     })
+  }
+
+  /**
+   * Describe every namespace through the fail-closed wire boundary. This is
+   * the non-optional form protocol adapters should call: unsupported
+   * secret-bearing schema composition rejects before any descriptor is returned.
+   * An allowlist lets a wire prove only the namespaces it actually exposes,
+   * so an unrelated same-process namespace cannot deny service to the adapter.
+   * @param namespaces - optional namespace allowlist; omit to describe all.
+   * @returns redacted descriptors with sanitized serialized schemas.
+   * @throws {SettingsWireSafetyError} when redaction coverage cannot be proven.
+   */
+  describeForWire(namespaces?: readonly string[]): SettingsDescriptor[] {
+    if (namespaces === undefined) return this.describe({ redactSecrets: true })
+    const allowed = new Set(namespaces)
+    return this.describeRegistrations(
+      [...this.registrations.values()].filter(registration => allowed.has(String(registration.ns))),
+      { redactSecrets: true },
+    )
   }
 
   /**

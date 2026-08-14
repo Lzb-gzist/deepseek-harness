@@ -1412,6 +1412,13 @@ export const SERVICE_API: readonly ServiceApiEntry[] = [
         returns: 'one descriptor per registered namespace, in registration order.',
       },
       {
+        signature: 'describeForWire(namespaces?: readonly string[]): SettingsDescriptor[]',
+        description: 'Describe every namespace through the fail-closed wire boundary. This is the non-optional form protocol adapters should call: unsupported secret-bearing schema composition rejects before any descriptor is returned. An allowlist lets a wire prove only the namespaces it actually exposes, so an unrelated same-process namespace cannot deny service to the adapter.',
+        parameters: [{ name: 'namespaces', description: 'optional namespace allowlist; omit to describe all.' }],
+        returns: 'redacted descriptors with sanitized serialized schemas.',
+        throws: ['{SettingsWireSafetyError} when redaction coverage cannot be proven.'],
+      },
+      {
         signature: 'get(ns: SettingsNamespace): unknown',
         description: 'Read one registered namespace\'s resolved value.',
         parameters: [{ name: 'ns', description: 'the namespace to read.' }],
