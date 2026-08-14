@@ -36,6 +36,8 @@ export interface HarnessClientOptions {
   env?: NodeJS.ProcessEnv
   /** Per-request timeout (ms); `undefined` waits indefinitely (a turn can legitimately run long). */
   requestTimeoutMs?: number
+  /** Largest runtime frame accepted in UTF-8 bytes (default 160 MiB). */
+  maxMessageBytes?: number
   /** Bound (ms) on the protocol `shutdown` exchange inside `close()` (default 1000). */
   shutdownTimeoutMs?: number
   /** Grace (ms) for the runtime's stdin-EOF quiesce during `close()` (default 6000). */

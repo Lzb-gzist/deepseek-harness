@@ -243,6 +243,18 @@ describe('DeepSeekHarness', () => {
 })
 
 describe('HarnessClient', () => {
+  it('passes its incoming frame limit to the protocol transport', async () => {
+    const client = new HarnessClient(fakeLaunch({}, { maxMessageBytes: 1234 }))
+    cleanups.push(() => client.close())
+    client.start()
+
+    const transport = (client as unknown as {
+      transport: { maxMessageBytes: number }
+    }).transport
+    expect(transport.maxMessageBytes).toBe(1234)
+    await client.close()
+  })
+
   it('times out a hung request at the per-call bound', async () => {
     const client = new HarnessClient(fakeLaunch({ FAKE_HANG_PROMPT: '1' }))
     cleanups.push(() => client.close())

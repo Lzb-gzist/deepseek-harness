@@ -254,7 +254,13 @@ export class HarnessClient {
       // will never be answered.
       this.transport?.close()
     })
-    const transport = new JsonRpcLineTransport(child.stdout, child.stdin)
+    const transport = new JsonRpcLineTransport(
+      child.stdout,
+      child.stdin,
+      this.options.maxMessageBytes === undefined
+        ? {}
+        : { maxMessageBytes: this.options.maxMessageBytes },
+    )
     transport.onNotification((method, params) => { this.dispatchNotification({ method, params }) })
     transport.start()
     this.transport = transport

@@ -1,7 +1,11 @@
 import { once } from 'node:events'
 import { PassThrough, Writable } from 'node:stream'
 import { describe, expect, it } from 'vitest'
-import { JsonRpcLineTransport, JsonRpcResponseError } from '../src/index.ts'
+import {
+  DEFAULT_MAX_MESSAGE_BYTES,
+  JsonRpcLineTransport,
+  JsonRpcResponseError,
+} from '../src/index.ts'
 
 function transportPair() {
   const aToB = new PassThrough()
@@ -12,6 +16,17 @@ function transportPair() {
 }
 
 describe('JsonRpcLineTransport', () => {
+  it('validates the incoming-frame byte limit', () => {
+    expect(DEFAULT_MAX_MESSAGE_BYTES).toBe(160 * 1024 * 1024)
+    for (const maxMessageBytes of [0, -1, 1.5, Number.NaN, Number.POSITIVE_INFINITY, Number.MAX_SAFE_INTEGER + 1]) {
+      expect(() => new JsonRpcLineTransport(
+        new PassThrough(),
+        new PassThrough(),
+        { maxMessageBytes },
+      )).toThrow('maxMessageBytes must be a positive safe integer')
+    }
+  })
+
   it('supports bidirectional requests and notifications over newline-delimited JSON-RPC', async () => {
     const { a, b } = transportPair()
     const notifications: Record<string, unknown>[] = []
@@ -186,6 +201,42 @@ describe('JsonRpcLineTransport', () => {
     await new Promise(resolve => setTimeout(resolve, 10))
 
     expect(notifications).toEqual([{ method: 'message', params: { text: '你好' } }])
+    transport.close()
+  })
+
+  it('bounds an unterminated oversized frame and resumes at the next line', async () => {
+    const input = new PassThrough()
+    const output = new PassThrough()
+    const transport = new JsonRpcLineTransport(input, output, { maxMessageBytes: 16 })
+    const notifications: string[] = []
+    transport.onNotification(method => notifications.push(method))
+    transport.start()
+
+    input.write('x'.repeat(10))
+    input.write('y'.repeat(7))
+    expect((transport as unknown as { buffer: string }).buffer).toBe('')
+
+    input.write('\n{"method":"ok"}\n')
+    await new Promise(resolve => setImmediate(resolve))
+    expect(notifications).toEqual(['ok'])
+    transport.close()
+  })
+
+  it('counts split UTF-8 bytes and preserves valid frames around an oversized line', async () => {
+    const input = new PassThrough()
+    const transport = new JsonRpcLineTransport(input, new PassThrough(), { maxMessageBytes: 14 })
+    const notifications: string[] = []
+    transport.onNotification(method => notifications.push(method))
+    transport.start()
+
+    input.write('{"method":"a"}\n')
+    const tail = Buffer.from('{"method":"你"}\n{"method":"b"}\n')
+    const character = tail.indexOf(Buffer.from('你'))
+    input.write(tail.subarray(0, character + 1))
+    input.write(tail.subarray(character + 1))
+    await new Promise(resolve => setImmediate(resolve))
+
+    expect(notifications).toEqual(['a', 'b'])
     transport.close()
   })
 

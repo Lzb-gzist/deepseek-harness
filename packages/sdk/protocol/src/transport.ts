@@ -1,7 +1,8 @@
 /**
  * Newline-delimited JSON-RPC 2.0 over byte streams. Frames with `id` and
  * `method` are requests, `id` alone is a response, and `method` alone is a
- * notification. Malformed lines are ignored; handler failures become error frames.
+ * notification. Malformed or oversized lines are ignored; handler failures
+ * become error frames.
  *
  * @module @deepseek-ai/dsh-sdk-protocol/transport
  */
@@ -13,6 +14,15 @@ import { StringDecoder } from 'node:string_decoder'
 type JsonRpcId = string | number
 type RequestHandler = (method: string, params: Record<string, unknown>) => Promise<unknown>
 type NotificationHandler = (method: string, params: Record<string, unknown>) => void
+
+/** Default UTF-8 byte ceiling for one incoming newline-delimited frame (160 MiB). */
+export const DEFAULT_MAX_MESSAGE_BYTES = 160 * 1024 * 1024
+
+/** Resource limits for one newline-delimited JSON-RPC transport. */
+export interface JsonRpcLineTransportOptions {
+  /** Largest incoming frame accepted before it is discarded through its newline. */
+  readonly maxMessageBytes?: number
+}
 
 /** A JSON-RPC error response, preserving the wire `code` and optional `data`. */
 export class JsonRpcResponseError extends Error {
@@ -61,16 +71,31 @@ interface PendingRequest {
  */
 export class JsonRpcLineTransport implements JsonRpcTransportPeer {
   private buffer = ''
+  private bufferBytes = 0
+  private discardingOversizedFrame = false
   private readonly decoder = new StringDecoder('utf8')
   private started = false
   private requestHandler: RequestHandler | undefined
   private notificationHandler: NotificationHandler | undefined
   private readonly pending = new Map<JsonRpcId, PendingRequest>()
+  private readonly maxMessageBytes: number
 
+  /**
+   * @param input - caller-owned stream carrying incoming UTF-8 frames.
+   * @param output - caller-owned stream receiving outgoing UTF-8 frames.
+   * @param options - incoming frame resource limits.
+   */
   constructor(
     private readonly input: Readable,
     private readonly output: Writable,
-  ) {}
+    options: JsonRpcLineTransportOptions = {},
+  ) {
+    const maxMessageBytes = options.maxMessageBytes ?? DEFAULT_MAX_MESSAGE_BYTES
+    if (!Number.isSafeInteger(maxMessageBytes) || maxMessageBytes < 1) {
+      throw new RangeError('maxMessageBytes must be a positive safe integer')
+    }
+    this.maxMessageBytes = maxMessageBytes
+  }
 
   /** Attach the input listeners and begin reading frames. Idempotent. */
   start(): void {
@@ -88,6 +113,7 @@ export class JsonRpcLineTransport implements JsonRpcTransportPeer {
     this.input.off('data', this.onData)
     this.input.off('error', this.onInputError)
     this.input.off('end', this.onInputEnd)
+    this.clearInputFrame()
     this.failPending(new Error('JSON-RPC transport closed'))
   }
 
@@ -173,19 +199,40 @@ export class JsonRpcLineTransport implements JsonRpcTransportPeer {
   }
 
   private readonly onData = (chunk: Buffer | string): void => {
-    this.buffer += typeof chunk === 'string' ? chunk : this.decoder.write(chunk)
-    this.drainLines()
+    this.consumeText(typeof chunk === 'string' ? chunk : this.decoder.write(chunk))
   }
 
-  private drainLines(): void {
+  private consumeText(text: string): void {
+    let offset = 0
     for (;;) {
-      const newline = this.buffer.indexOf('\n')
-      if (newline < 0) break
-      const line = this.buffer.slice(0, newline).trim()
-      this.buffer = this.buffer.slice(newline + 1)
-      if (!line) continue
-      void this.handleLine(line)
+      const newline = text.indexOf('\n', offset)
+      const end = newline < 0 ? text.length : newline
+      if (!this.discardingOversizedFrame) {
+        const segment = text.slice(offset, end)
+        const segmentBytes = Buffer.byteLength(segment)
+        if (this.bufferBytes + segmentBytes > this.maxMessageBytes) {
+          this.clearInputFrame()
+          this.discardingOversizedFrame = newline < 0
+        } else {
+          this.buffer += segment
+          this.bufferBytes += segmentBytes
+          if (newline >= 0) {
+            const line = this.buffer.trim()
+            this.clearInputFrame()
+            if (line) void this.handleLine(line)
+          }
+        }
+      } else if (newline >= 0) {
+        this.discardingOversizedFrame = false
+      }
+      if (newline < 0) return
+      offset = newline + 1
     }
+  }
+
+  private clearInputFrame(): void {
+    this.buffer = ''
+    this.bufferBytes = 0
   }
 
   private readonly onInputError = (error: Error): void => {
@@ -193,8 +240,9 @@ export class JsonRpcLineTransport implements JsonRpcTransportPeer {
   }
 
   private readonly onInputEnd = (): void => {
-    this.buffer += this.decoder.end()
-    this.drainLines()
+    this.consumeText(this.decoder.end())
+    this.clearInputFrame()
+    this.discardingOversizedFrame = false
     this.failPending(new Error('JSON-RPC input closed'))
   }
 
